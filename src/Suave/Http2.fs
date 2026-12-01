@@ -1407,6 +1407,7 @@ module Http2 =
     inboundWindow           : FlowControlWindow
     /// Send window: octets WE may still send on this stream.
     outboundWindow          : FlowControlWindow
+    mutable outboundInitialWindow : int32
     /// Decoded request headers (built when the opening header block completes).
     mutable requestHeaders  : (string * string) list
     /// Trailing headers (set when a trailing HEADERS block completes).
@@ -1423,6 +1424,7 @@ module Http2 =
       bodyBuffer       = new MemoryStream()
       inboundWindow    = newFlowControlWindow localInitialWindow
       outboundWindow   = newFlowControlWindow peerInitialWindow
+      outboundInitialWindow = peerInitialWindow
       requestHeaders   = []
       trailers         = []
       endStreamReceived = false
@@ -1666,10 +1668,13 @@ module Http2 =
             // task is already completed and the await returns immediately;
             // we then re-loop and re-check the windows.
             let waiter = windowSignal
-            let available =
-              min connectionOutboundWindow.available streamWindow.available
+            let streamAvailable = int64 streamWindow.available + int64 peerSettings.initialWindowSize - int64 streamData.outboundInitialWindow
+            if streamAvailable > int64 maxFlowControlWindow then
+              do! x.sendGoAwayAndStop FlowControlError
+              aborted <- true
+            let available = if aborted || streamAvailable <= 0L then 0 else min connectionOutboundWindow.available (int32 streamAvailable)
             if available <= 0 then
-              do! Async.AwaitTask waiter.Task
+              if not aborted then do! Async.AwaitTask waiter.Task
             else
               let chunkSize = min (data.Length - offset) (min available maxFrameSize)
               let chunk =
@@ -1680,7 +1685,8 @@ module Http2 =
               // this; they only go negative via SETTINGS_INITIAL_WINDOW_SIZE
               // adjustments (RFC 7540 §6.9.2), not via send accounting.
               connectionOutboundWindow.available <- connectionOutboundWindow.available - chunkSize
-              streamWindow.available <- streamWindow.available - chunkSize
+              streamData.outboundInitialWindow <- peerSettings.initialWindowSize
+              streamWindow.available <- int32 streamAvailable - chunkSize
               let isLast = endStream && offset >= data.Length
               do! x.writeFrameSerialized(
                     { flags = (if isLast then setEndStream 0uy else 0uy)
@@ -2041,17 +2047,11 @@ module Http2 =
     }
 
     /// Apply a non-ACK SETTINGS frame from the peer and emit a SETTINGS-ACK.
-    /// Also adjusts every outbound stream window by the delta between the
-    /// old and new SETTINGS_INITIAL_WINDOW_SIZE (RFC 7540 §6.9.2).
     member x.applyPeerSettings (newSettings: Settings) = async {
       let oldInitial = peerSettings.initialWindowSize
       let newInitial = newSettings.initialWindowSize
       peerSettings <- newSettings
       if oldInitial <> newInitial then
-        for s in streams.Values do
-          // We don't fail the connection if applying the delta would overflow;
-          // h2spec exercises this case more strictly than we currently model.
-          applyInitialWindowSizeChange s.outboundWindow oldInitial newInitial |> ignore
         // An increase may unblock writers waiting on flow control; a decrease
         // cannot, but signalling is harmless (awaiters re-check the window).
         if newInitial > oldInitial then
@@ -2176,18 +2176,30 @@ module Http2 =
           signalWindowUpdate ()
         | WindowUpdate inc ->
           let target =
-            if header.streamIdentifier = 0 then Some connectionOutboundWindow
+            if header.streamIdentifier = 0 then Some (Choice1Of2 connectionOutboundWindow)
             else
               match streams.TryGetValue header.streamIdentifier with
-              | true, s -> Some s.outboundWindow
+              | true, s -> Some (Choice2Of2 s)
               | _ -> None
           match target with
           | None ->
             // WINDOW_UPDATE on an unknown stream — ignore (could be a
             // stream we already closed).
             ()
-          | Some w ->
-            match increment w inc with
+          | Some target ->
+            let result =
+              match target with
+              | Choice1Of2 w ->
+                increment w inc
+              | Choice2Of2 s ->
+                let next = int64 peerSettings.initialWindowSize + int64 s.outboundWindow.available - int64 s.outboundInitialWindow + int64 inc
+                if inc <= 0 then Result.Error ProtocolError
+                elif next > int64 maxFlowControlWindow then Result.Error FlowControlError
+                else
+                  s.outboundWindow.available <- int32 next
+                  s.outboundInitialWindow <- peerSettings.initialWindowSize
+                  Ok ()
+            match result with
             | Result.Error err when header.streamIdentifier = 0 ->
               do! x.sendGoAwayAndStop err
             | Result.Error err ->
