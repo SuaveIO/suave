@@ -106,3 +106,11 @@ module Decoding =
     dec wbuf rbuf len
     Array.sub buf 0 (int wbuf.Position)
 
+  /// Decode `len` Huffman-coded octets into a buffer sized for them: the
+  /// shortest code is 5 bits, so they decode to at most len * 8 / 5 octets.
+  /// `decode` writes into a fixed buffer and fails on a longer string.
+  let decodeSized (rbuf : MemoryStream) (len : int) =
+    let wbuf = new MemoryStream(len * 8 / 5 + 8)
+    dec wbuf rbuf len
+    wbuf.ToArray()
+

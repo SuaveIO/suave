@@ -2417,3 +2417,169 @@ let http2HardeningTests (_ : SuaveConfig) =
         c.Request 1 "GET" "/" [] true
         Expect.equal (c.StatusOn 1) (Some "500") "500 instead of the invalid response")
   ]
+
+[<Tests>]
+let http2CorrectnessTests (_ : SuaveConfig) =
+  let freePort () =
+    let l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    l.Start()
+    let port = (l.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    l.Stop()
+    port
+
+  let withServer (app: WebPart) (body: int -> unit) =
+    let port = freePort ()
+    let cts = new System.Threading.CancellationTokenSource()
+    let cfg =
+      { defaultConfig with
+          bindings = [ HttpBinding.create HTTP System.Net.IPAddress.Loopback (uint16 port) ]
+          hideStartupMessage = true
+          cancellationToken = cts.Token }
+    let ready, serverTask = Web.startWebServerAsync cfg app
+    try
+      ready |> Async.RunSynchronously |> ignore
+      body port
+    finally
+      cts.Cancel()
+      try serverTask.Wait(TimeSpan.FromSeconds 5.0) |> ignore with _ -> ()
+
+  /// The response on `streamId`: the frames of its header block (HEADERS then
+  /// any CONTINUATION), and its DATA, until END_STREAM.
+  let readResponse (c: H2RawClient) (streamId: int) =
+    let headerFrames = ResizeArray<byte * byte[]>()
+    let body = new MemoryStream()
+    let mutable headersFlags = 0uy
+    let mutable ended = false
+    while not ended do
+      match c.Read() with
+      | None -> ended <- true
+      | Some (t, flags, sid, p) when sid = streamId ->
+        match t with
+        | 1uy ->
+          headersFlags <- flags
+          headerFrames.Add((t, p))
+          if flags &&& 1uy = 1uy then ended <- true
+        | 9uy -> headerFrames.Add((t, p))
+        | 0uy ->
+          body.Write(p, 0, p.Length)
+          if flags &&& 1uy = 1uy then ended <- true
+        | 3uy -> ended <- true
+        | _ -> ()
+      | Some _ -> ()
+    let block = headerFrames |> Seq.collect snd |> Array.ofSeq
+    let headers = Hpack.decodeHeader (newDynamicTableForDecoding 4096 4096) block
+    headerFrames, headersFlags, headers, body.ToArray()
+
+  testSequenced <| testList "Http2 correctness" [
+    testCase "the HPACK decoder evicts entries to stay within its size" <| fun _ ->
+      let enc = newDynamicTableForEncoding 4096
+      let dec = newDynamicTableForDecoding 4096 4096
+      for i in 0 .. 199 do
+        let headers = [ sprintf "x-header-%d" i, String('v', 40) ]
+        let decoded = Hpack.decodeHeader dec (encodeHpackHeaderBlock enc headers)
+        Expect.equal decoded headers (sprintf "block %d decodes" i)
+      Expect.isLessThanOrEqual dec.dynamicTableSize 4096 "table within its size"
+      Expect.isLessThanOrEqual dec.numOfEntries dec.maxNumOfEntries "within its slots"
+
+    testCase "a dynamic table size update is applied" <| fun _ ->
+      let enc = newDynamicTableForEncoding 4096
+      let dec = newDynamicTableForDecoding 4096 4096
+      Hpack.decodeHeader dec (encodeHpackHeaderBlock enc [ "x-a", "1" ]) |> ignore
+      Expect.equal dec.numOfEntries 1 "one entry"
+      // 0x20: a size update to 0, then an indexed :method GET (0x82).
+      let decoded = Hpack.decodeHeader dec [| 0x20uy; 0x82uy |]
+      Expect.equal decoded [ ":method", "GET" ] "block decodes"
+      Expect.equal dec.numOfEntries 0 "table emptied"
+      Expect.equal dec.maxDynamicTableSize 0 "new maximum"
+
+    testCase "a Huffman-coded header longer than 4 KiB decodes" <| fun _ ->
+      let value = String('a', 10000)
+      let enc = newDynamicTableForEncoding 4096
+      let block = Hpack.encodeHeader { algorithm = Naive; useHuffman = true } 65536 enc [ "cookie", value ]
+      let decoded = Hpack.decodeHeaderBounded (newDynamicTableForDecoding 4096 4096) (Some 65536) block
+      Expect.equal decoded [ "cookie", value ] "decoded"
+
+    testCase "a SETTINGS frame updates only the settings it lists" <| fun _ ->
+      let current = { defaultSetting with maxFrameSize = 32768; initialWindowSize = 1000 }
+      let payload = [| 0uy; 4uy; 0uy; 0uy; 0x10uy; 0uy |] // INITIAL_WINDOW_SIZE = 4096
+      let updated = applySettingsPayload current payload
+      Expect.equal updated.initialWindowSize 4096 "listed setting changed"
+      Expect.equal updated.maxFrameSize 32768 "other settings kept"
+
+    testCase "padding as long as the payload is a PROTOCOL_ERROR" <| fun _ ->
+      withServer (Successful.OK "ok") (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "POST" "/" [] false
+        c.Send 0uy 0x8uy 1 [| 5uy; 1uy |]
+        Expect.equal (c.GoAway()) (Some 1u) "GOAWAY(PROTOCOL_ERROR), not INTERNAL_ERROR")
+
+    testCase "a HEADERS frame too short for its priority block is a PROTOCOL_ERROR" <| fun _ ->
+      withServer (Successful.OK "ok") (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Send 1uy 0x25uy 1 [| 0uy; 0uy |]
+        Expect.equal (c.GoAway()) (Some 1u) "GOAWAY(PROTOCOL_ERROR)")
+
+    testCase "a GOAWAY shorter than 8 bytes is a FRAME_SIZE_ERROR" <| fun _ ->
+      withServer (Successful.OK "ok") (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Send 7uy 0uy 0 [| 0uy; 0uy; 0uy; 0uy |]
+        Expect.equal (c.GoAway()) (Some 6u) "GOAWAY(FRAME_SIZE_ERROR)")
+
+    testCase "a header block larger than the frame size is split into CONTINUATION frames" <| fun _ ->
+      let big = String('a', 40000)
+      withServer (Writers.setHeader "x-big" big >=> Successful.OK "ok") (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "GET" "/" [] true
+        let frames, _, headers, body = readResponse c 1
+        Expect.isGreaterThan frames.Count 1 "several frames"
+        Expect.equal (fst frames.[0]) 1uy "HEADERS first"
+        Expect.isTrue (frames |> Seq.skip 1 |> Seq.forall (fun (t, _) -> t = 9uy)) "then CONTINUATION"
+        Expect.isTrue (frames |> Seq.forall (fun (_, p) -> p.Length <= 16384)) "each within 16 KiB"
+        Expect.equal (headers |> List.tryFind (fun (n, _) -> n = "x-big") |> Option.map snd) (Some big) "the header arrives whole"
+        Expect.equal (Text.Encoding.UTF8.GetString body) "ok" "and the body")
+
+    testCase "a response to HEAD has no body" <| fun _ ->
+      withServer (Successful.OK "a body that must not be sent") (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "HEAD" "/" [] true
+        let _, flags, headers, body = readResponse c 1
+        Expect.equal (headers |> List.tryFind (fun (n, _) -> n = ":status") |> Option.map snd) (Some "200") "200"
+        Expect.equal (flags &&& 1uy) 1uy "END_STREAM on the HEADERS frame"
+        Expect.equal body.Length 0 "no DATA")
+
+    testCase "a multipart/form-data body is parsed into fields and files" <| fun _ ->
+      let app : WebPart =
+        request (fun r ->
+          let fields = r.multiPartFields |> Seq.map (fun (k, v) -> k + "=" + v) |> String.concat ","
+          let files =
+            r.files |> Seq.map (fun f -> sprintf "%s:%s:%s" f.fieldName f.fileName (File.ReadAllText f.tempFilePath))
+            |> String.concat ","
+          Successful.OK (fields + "|" + files))
+      let multipart =
+        String.concat "\r\n"
+          [ "--XyZ"
+            "Content-Disposition: form-data; name=\"title\""
+            ""
+            "hello"
+            "--XyZ"
+            "Content-Disposition: form-data; name=\"doc\"; filename=\"a.txt\""
+            "Content-Type: text/plain"
+            ""
+            "file contents"
+            "--XyZ--"
+            "" ]
+        |> Text.Encoding.UTF8.GetBytes
+      withServer app (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "POST" "/" [ "content-type", "multipart/form-data; boundary=XyZ" ] false
+        c.Send 0uy 1uy 1 multipart
+        let _, _, headers, body = readResponse c 1
+        Expect.equal (headers |> List.tryFind (fun (n, _) -> n = ":status") |> Option.map snd) (Some "200") "200"
+        Expect.equal (Text.Encoding.UTF8.GetString body) "title=hello|doc:a.txt:file contents" "fields and files")
+  ]
