@@ -230,6 +230,32 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
 
   let mutable readerCancellationTokenSource : Threading.CancellationTokenSource = null
 
+  // Byte budget for the marker-delimited reads (`readUntilPattern`, `readLine`,
+  // `readHeaders`) and `skip`, set while a multipart body is parsed so that the
+  // parser cannot read past the request's Content-Length. Unlimited otherwise.
+  let mutable readLimited = false
+  let mutable readRemaining = Int64.MaxValue
+
+  static let bodyOverrun =
+    InputDataError (Some 400, "Bad Request: body longer than its Content-Length")
+
+  /// Consume a byte count from the read budget.
+  let consumeBudget (n : int64) =
+    if readLimited then readRemaining <- readRemaining - n
+
+  /// Limit the marker-delimited reads and `skip` to the next `n` bytes of input
+  /// until `clearReadLimit` is called.
+  member internal x.setReadLimit (n : int64) =
+    readLimited <- true
+    readRemaining <- n
+
+  /// Bytes left in the budget set by `setReadLimit`.
+  member internal x.readLimitRemaining = readRemaining
+
+  member internal x.clearReadLimit () =
+    readLimited <- false
+    readRemaining <- Int64.MaxValue
+
   member this.cancelPendingReads() =
     // Cancel the token first to stop any pending operations
     if readerCancellationTokenSource <> null && not readerCancellationTokenSource.IsCancellationRequested then
@@ -329,6 +355,23 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
 
   static member val private EmptyLineMarker : byte[] = [| 13uy; 10uy; 13uy; 10uy |]
 
+  static member val internal headersTooLarge =
+    InputDataError (Some 431, "Request Header Fields Too Large")
+
+  /// True when `span` is a non-empty RFC 9110 §5.6.2 token.
+  static member private isToken (span : ReadOnlySpan<byte>) : bool =
+    let mutable ok = span.Length > 0
+    let mutable i = 0
+    while ok && i < span.Length do
+      let b = span.[i]
+      ok <-
+        (b >= 0x61uy && b <= 0x7Auy) || (b >= 0x41uy && b <= 0x5Auy) || (b >= 0x30uy && b <= 0x39uy)
+        || b = 0x21uy || (b >= 0x23uy && b <= 0x27uy) || b = 0x2Auy || b = 0x2Buy
+        || b = 0x2Duy || b = 0x2Euy || b = 0x5Euy || b = 0x5Fuy || b = 0x60uy
+        || b = 0x7Cuy || b = 0x7Euy
+      i <- i + 1
+    ok
+
   /// Inspect an already-available `ReadResult` for the marker and advance the
   /// pipe reader. Returns `ValueSome r` when the scan is terminal (marker found,
   /// failure, or end-of-stream) and `ValueNone` when more data is required.
@@ -344,19 +387,30 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
         ValueSome(Result.Error(Error.ConnectionError "no more data"))
       else
         match findMarker marker bufferSequence with
+        | ValueSome p when readLimited && p + marker.LongLength > readRemaining ->
+          // The marker lies beyond the read budget (the declared body length).
+          pipe.Reader.AdvanceTo(bufferSequence.Start, bufferSequence.End)
+          ValueSome(Result.Ok(ScanResult.Error bodyOverrun))
         | ValueSome p ->
           let res = Aux.split bufferSequence p select
           match res with
           | Continue n ->
+            consumeBudget (n + int64 marker.Length)
             pipe.Reader.AdvanceTo(bufferSequence.GetPosition(n + int64 marker.Length))
             ValueSome(Result.Ok(ScanResult.Found n))
           | FailWith s ->
             pipe.Reader.AdvanceTo(bufferSequence.Start, bufferSequence.End)
             ValueSome(Result.Ok(ScanResult.Error s))
+        | ValueNone when readLimited && bufferSequence.Length >= readRemaining ->
+          // The whole budget is buffered and holds no marker, so the marker
+          // cannot end within it.
+          pipe.Reader.AdvanceTo(bufferSequence.Start, bufferSequence.End)
+          ValueSome(Result.Ok(ScanResult.Error bodyOverrun))
         | ValueNone ->
           let examinePosition = bufferSequence.Length - marker.LongLength
           if examinePosition > 0L then
             let _ = Aux.split bufferSequence examinePosition select
+            consumeBudget examinePosition
             pipe.Reader.AdvanceTo(bufferSequence.GetPosition(examinePosition), bufferSequence.End)
           else
             pipe.Reader.AdvanceTo(bufferSequence.Start, bufferSequence.End)
@@ -432,6 +486,10 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
 
   /// Discard the next `n` bytes of input, pumping the transport as needed.
   member internal x.skip (n : int) : SocketOp<unit> =
+    if readLimited && int64 n > readRemaining then
+      ValueTask<Result<unit,Error>>(Result.Error bodyOverrun)
+    else
+    consumeBudget (int64 n)
     ValueTask<Result<unit,Error>>(
       task {
         let mutable remaining = int64 n
@@ -595,6 +653,13 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
         vEnd <- vEnd - 1
       // Resolve the canonical lowercase name without allocating when possible.
       let knownName = KnownHeaders.tryMatch nameSpan
+      // RFC 9112 §5.1: a field name is a token, so whitespace before the colon
+      // ("Content-Length : 5") or a folded continuation line (obs-fold, starting
+      // with SP/HTAB) is rejected with 400 rather than stored under a name that
+      // differs from what an intermediary in front of us may have read.
+      if isNull knownName && not (HttpReader.isToken nameSpan) then
+        Result.Error (InputDataError (Some 400, "Bad Request: Malformed Header"))
+      else
       let name =
         if not (isNull knownName) then
           knownName
@@ -635,12 +700,15 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
       task {
         let mutable flag = true
         let mutable result : Result<List<string*string>,Error> = Ok headers
+        // Bytes of header lines read so far, CRLFs included, against
+        // `Globals.maxRequestHeaderBytes`.
+        let mutable total = 0
         while flag && (not cancellationToken.IsCancellationRequested) do
           let mutable offset = 0
           let! readResult =
             x.readUntilPattern EOL (fun a count ->
-              if offset + count > readLineBuffer.Length then
-                FailWith (InputDataError (Some 414, "Line Too Long"))
+              if offset + count > readLineBuffer.Length || total + offset + count > Globals.maxRequestHeaderBytes then
+                FailWith HttpReader.headersTooLarge
               else
                 let source = a.Span.Slice(0, int count)
                 let target = new Span<byte>(readLineBuffer, offset, int count)
@@ -652,9 +720,13 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
             flag <- false
             result <- Result.Error e
           | Ok _ ->
+            total <- total + offset + EOL.Length
             if offset = 0 then
               // Empty line — end of headers
               flag <- false
+            elif total > Globals.maxRequestHeaderBytes then
+              flag <- false
+              result <- Result.Error HttpReader.headersTooLarge
             else
               match x.parseHeaderLine 0 offset with
               | Ok kv -> headers.Add kv
@@ -790,10 +862,12 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
               let segment = bufferSequence.First
               if segment.Length > remaining then
                 select segment remaining
+                consumeBudget (int64 remaining)
                 pipe.Reader.AdvanceTo(bufferSequence.GetPosition(int64 remaining))
                 remaining <- 0
               elif segment.Length > 0 then
                 select segment segment.Length
+                consumeBudget (int64 segment.Length)
                 pipe.Reader.AdvanceTo(bufferSequence.GetPosition(int64 segment.Length))
                 remaining <- remaining - segment.Length
               else

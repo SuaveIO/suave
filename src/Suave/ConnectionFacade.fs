@@ -18,10 +18,93 @@ open System.Threading
 open System.Threading.Tasks
 open ConnectionHealthChecker
 
+/// How the body of an HTTP/1.x request is delimited (RFC 9112 §6.3).
+[<Struct>]
+type internal BodyFraming =
+  | NoBody
+  | Length of length : int64
+  | Chunked
+
+module internal RequestFraming =
+
+  let private invalidContentLength =
+    InputDataError (Some 400, "Bad Request: invalid Content-Length")
+
+  /// Parses a Content-Length value, which is 1*DIGIT (RFC 9110 §8.6). Signs,
+  /// spaces and other characters that `Convert.ToInt32` would accept are not.
+  let tryParseContentLength (s : string) : int64 voption =
+    if String.IsNullOrEmpty s || s.Length > 18 then ValueNone
+    else
+      let mutable n = 0L
+      let mutable ok = true
+      for c in s do
+        if c >= '0' && c <= '9' then n <- n * 10L + int64 (int c - int '0')
+        else ok <- false
+      if ok then ValueSome n else ValueNone
+
+  /// Parses the size of a chunk line (RFC 9112 §7.1): hex digits, optionally
+  /// followed by whitespace and `;` chunk extensions, which are ignored.
+  let tryParseChunkSize (line : string) : int64 voption =
+    let semi = line.IndexOf ';'
+    let size = (if semi >= 0 then line.Substring(0, semi) else line).TrimEnd(' ', '\t')
+    if size.Length = 0 || size.Length > 15 then ValueNone
+    else
+      let mutable n = 0L
+      let mutable ok = true
+      for c in size do
+        let digit =
+          if c >= '0' && c <= '9' then int c - int '0'
+          elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
+          elif c >= 'A' && c <= 'F' then int c - int 'A' + 10
+          else -1
+        if digit < 0 then ok <- false
+        else n <- n * 16L + int64 digit
+      if ok then ValueSome n else ValueNone
+
+  /// Decides how the request body is framed from its Content-Length and
+  /// Transfer-Encoding headers. Anything ambiguous is an error, since a front
+  /// proxy that framed the message differently could otherwise smuggle a
+  /// second request inside the body (RFC 9112 §6.1, §6.3, §11.2):
+  ///   * Content-Length values (repeated headers or comma lists) must all be
+  ///     the same number: 400 otherwise;
+  ///   * Transfer-Encoding with Content-Length, or in an HTTP/1.0 request: 400;
+  ///   * a Transfer-Encoding other than `chunked`: 501.
+  let requestFraming (httpVersion : string) (headers : List<string*string>) : Result<BodyFraming, Error> =
+    let mutable contentLength = ValueNone
+    let mutable invalid = false
+    let mutable transferEncoding : string = null
+    for (name, value) in headers do
+      if String.Equals(name, "content-length", StringComparison.Ordinal) then
+        for part in value.Split ',' do
+          match tryParseContentLength (part.Trim()) with
+          | ValueSome n when contentLength.IsNone || contentLength.Value = n ->
+            contentLength <- ValueSome n
+          | _ ->
+            invalid <- true
+      elif String.Equals(name, "transfer-encoding", StringComparison.Ordinal) then
+        transferEncoding <- if isNull transferEncoding then value else transferEncoding + "," + value
+    if invalid then
+      Result.Error invalidContentLength
+    elif not (isNull transferEncoding) then
+      if contentLength.IsSome then
+        Result.Error (InputDataError (Some 400, "Bad Request: both Transfer-Encoding and Content-Length"))
+      elif not (String.Equals(httpVersion, "HTTP/1.1", StringComparison.Ordinal)) then
+        Result.Error (InputDataError (Some 400, "Bad Request: Transfer-Encoding in a request that is not HTTP/1.1"))
+      else
+        let codings =
+          transferEncoding.Split ','
+          |> Array.map (fun s -> s.Trim())
+          |> Array.filter (fun s -> s.Length > 0)
+        if codings.Length = 1 && String.equalsOrdinalCI codings.[0] "chunked" then Ok Chunked
+        else Result.Error (InputDataError (Some 501, "Not Implemented: unsupported Transfer-Encoding"))
+    else
+      match contentLength with
+      | ValueSome n -> Ok (Length n)
+      | ValueNone -> Ok NoBody
+
 type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPool: ConcurrentPool<ConnectionFacade>, tracker: ActiveConnectionTracker<ConnectionFacade>, cancellationToken: CancellationToken, webpart: WebPart) =
 
   static let mutable connectionIdCounter = 0L
-  static let absentContentLength : Choice<string,string> = Choice2Of2 "Key content-length was not present"
   static let absentContentType : Choice<string,string> = Choice2Of2 "Key content-type was not present"
   let connectionId = Interlocked.Increment(&connectionIdCounter)
 
@@ -46,6 +129,18 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
   // The request head taken by `requestLoop`. A field rather than a local: assigned
   // across awaits inside try/with, a local would be boxed into a ref cell per request.
   let mutable pendingHead = HeadIncomplete
+
+  // Deadline for receiving the next request head, as an Environment.TickCount64
+  // value; 0 when none is armed. Checked once a second by the pool's sweeper
+  // (see `Tcp.createPools`), which shuts the connection down once it passes.
+  // Arming is a plain write; disarming and expiring take `deadlineLock`, so
+  // that once `disarmDeadline` returns the sweeper can no longer shut down this
+  // connection for a deadline it found expired before.
+  let mutable headDeadline = 0L
+  let deadlineLock = obj()
+  // True while armed for `Globals.keepAliveTimeout` (no byte of the next
+  // request yet) rather than `Globals.requestHeadTimeout`.
+  let mutable waitingIdle = false
 
   let readFilePart boundary (headerParams : Dictionary<string,string>) fieldName contentType : SocketOp<HttpUpload option> =
     // Extract the filename from header params BEFORE opening any stream so that sink
@@ -212,10 +307,31 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           return ()
       }
 
+    // The two bytes after a delimiter: "--" closes the body, CRLF starts another
+    // part. Read as bytes rather than as a line because the closing delimiter
+    // need not be followed by a CRLF (RFC 2046 §5.1.1); whatever follows it
+    // within Content-Length is skipped by `parsePostData`.
+    let readDelimiterSuffix () : SocketOp<string> =
+      ValueTask<Result<string,Error>>(
+        task {
+          if reader.readLimitRemaining < 2L then
+            return Result.Error (InputDataError (Some 400, "Invalid multipart format"))
+          else
+            let suffix = Array.zeroCreate<byte> 2
+            let mutable got = 0
+            do! reader.readPostData 2 (fun a count ->
+                  a.Span.Slice(0, count).CopyTo(Span<byte>(suffix, got, count))
+                  got <- got + count)
+            if got <> 2 then
+              return Result.Error (ConnectionError "short read on multipart body")
+            else
+              return Ok (Globals.UTF8.GetString suffix)
+        })
+
     let nexPart () = socket{
         do! parsePart ()
-        let! line = reader.readLine ()
-        return line
+        let! suffix = readDelimiterSuffix ()
+        return suffix
     }
 
     let parsePartLoop () = task{
@@ -225,11 +341,11 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       while parsing && not error && not(cancellationToken.IsCancellationRequested) do
         let! nextPartResult = (nexPart()).AsTask()
         match nextPartResult with
-        | Ok line ->
-          if line.StartsWith("--") then
+        | Ok suffix ->
+          if suffix = "--" then
             // reached end boundary
             parsing <- false
-          else if line <> String.Empty then
+          else if suffix <> "\r\n" then
             result <- Result.Error(InputDataError (Some 413, "Invalid multipart format"))
             error <- true
         | Result.Error e ->
@@ -268,6 +384,58 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           // body is silently truncated and zero-padded.
           return Result.Error (ConnectionError (sprintf "short read on request body: expected %d bytes, got %d" contentLength offset))
       })
+
+  /// Reads a `Transfer-Encoding: chunked` request body (RFC 9112 §7.1) of at
+  /// most `maxContentLength` decoded bytes. Chunk extensions and trailer
+  /// fields are read and discarded.
+  let readChunkedBody (maxContentLength : int) : Task<Result<byte[],Error>> =
+    task {
+      use body = new MemoryStream()
+      let mutable result = Ok ()
+      let mutable reading = true
+      while reading do
+        match! reader.readLine() with
+        | Result.Error e ->
+          result <- Result.Error e
+          reading <- false
+        | Ok line ->
+          match RequestFraming.tryParseChunkSize line with
+          | ValueNone ->
+            result <- Result.Error (InputDataError (Some 400, "Bad Request: invalid chunk size"))
+            reading <- false
+          | ValueSome 0L ->
+            // Last chunk: the trailer section ends with an empty line.
+            let trailers = List<string*string>()
+            match! reader.readHeadersInto trailers with
+            | Result.Error e -> result <- Result.Error e
+            | Ok _ -> ()
+            reading <- false
+          | ValueSome size when body.Length + size > int64 maxContentLength ->
+            result <- Result.Error (InputDataError (Some 413, "Payload too large"))
+            reading <- false
+          | ValueSome size ->
+            let size = int size
+            let mutable got = 0
+            do! reader.readPostData size (fun a count ->
+                  body.Write(a.Span.Slice(0, count))
+                  got <- got + count)
+            if got <> size then
+              result <- Result.Error (ConnectionError "short read on chunked request body")
+              reading <- false
+            else
+              // The chunk data is followed by CRLF.
+              match! reader.readLine() with
+              | Ok "" -> ()
+              | Ok _ ->
+                result <- Result.Error (InputDataError (Some 400, "Bad Request: invalid chunk"))
+                reading <- false
+              | Result.Error e ->
+                result <- Result.Error e
+                reading <- false
+      match result with
+      | Ok () -> return Ok (body.ToArray())
+      | Result.Error e -> return Result.Error e
+    }
 
   member val Connection = connection with get,set
   member val Runtime = runtime with get,set
@@ -315,16 +483,34 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         match contentLengthHeader with
         | Choice2Of2 _ -> return Ok ()
         | Choice1Of2 contentLengthString ->
-          let contentLength = Convert.ToInt32 contentLengthString
-          if contentLength > maxContentLength then
+          match RequestFraming.tryParseContentLength contentLengthString with
+          | ValueNone ->
+            return Result.Error (InputDataError (Some 400, "Bad Request: invalid Content-Length"))
+          | ValueSome contentLength when contentLength > int64 maxContentLength ->
             return Result.Error (InputDataError (Some 413, "Payload too large"))
-          else
+          | ValueSome contentLength ->
+            let contentLength = int contentLength
             match contentTypeHeader with
             | Choice1Of2 ce when String.startsWith "multipart/form-data" ce ->
               let boundary = "--" + parseBoundary ce
-              // Cold path: keep the socket { } CE for multipart; we don't try to optimize it here.
-              let! mp = (parseMultipart boundary).AsTask()
-              return mp
+              // The multipart parser reads up to delimiters rather than a byte
+              // count, so bound it by Content-Length: it fails with 400 instead of
+              // reading past the body (into the next request, or for as long as
+              // the client keeps sending), and what follows the closing delimiter
+              // within the body is skipped so the next request starts at the
+              // right byte.
+              reader.setReadLimit (int64 contentLength)
+              try
+                // Cold path: keep the socket { } CE for multipart; we don't try to optimize it here.
+                let! mp = (parseMultipart boundary).AsTask()
+                match mp with
+                | Ok () when reader.readLimitRemaining > 0L ->
+                  let! skipped = (reader.skip (int reader.readLimitRemaining)).AsTask()
+                  return skipped
+                | _ ->
+                  return mp
+              finally
+                reader.clearReadLimit()
             | _ ->
               // application/x-www-form-urlencoded and everything else read raw bytes.
               let! raw = (getRawPostData contentLength).AsTask()
@@ -400,6 +586,8 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       // are consumed by the prior-knowledge handler, not by the HTTP/1.1
       // header parser).
       if ConnectionFacade.isHttp2PriorKnowledgePreface rawMethod path httpVersion then
+        // HTTP/2 runs its own loop from here; the HTTP/1.x head deadline ends.
+        this.disarmDeadline()
         let request =
           { httpVersion      = httpVersion
             binding          = runtime.matchedBinding
@@ -417,6 +605,8 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       let! headersRes =
         if headersRead then ValueTask<Result<List<string*string>, Error>>(Ok requestHeaders)
         else reader.readHeadersInto(requestHeaders)
+      // The head is complete (or failed): the body is not under its deadline.
+      this.disarmDeadline()
       match headersRes with
       | Result.Error e -> return Result.Error e
       | Ok headers ->
@@ -430,16 +620,45 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         return Result.Error (InputDataError (None, "Missing 'Host' header"))
       | rawHost ->
 
-      // 100-continue handling
-      if header "expect" = "100-continue" then
+      match RequestFraming.requestFraming httpVersion headers with
+      | Result.Error e -> return Result.Error e
+      | Ok framing ->
+
+      let contentType = match header "content-type" with null -> absentContentType | v -> Choice1Of2 v
+      match framing with
+      | Length n when n > int64 runtime.maxContentLength ->
+        // Refused before any `100 Continue`, so the client need not send the body.
+        return Result.Error (InputDataError (Some 413, "Payload too large"))
+      | Chunked when (match contentType with Choice1Of2 ce -> String.startsWith "multipart/form-data" ce | _ -> false) ->
+        // The multipart parser reads straight from the connection and needs
+        // the body's length to stay within it.
+        return Result.Error (InputDataError (Some 411, "Length Required"))
+      | _ ->
+
+      // 100-continue handling (the expectation token is case-insensitive)
+      match framing, header "expect" with
+      | NoBody, _ | _, null -> ()
+      | _, expect when String.equalsOrdinalCI (expect.Trim()) "100-continue" ->
         let! _ = httpOutput.run HttpRequest.empty Intermediate.CONTINUE
         ()
+      | _ -> ()
 
       let! postRes =
-        this.parsePostData
-          runtime.maxContentLength
-          (match header "content-length" with null -> absentContentLength | v -> Choice1Of2 v)
-          (match header "content-type" with null -> absentContentType | v -> Choice1Of2 v)
+        match framing with
+        | NoBody ->
+          Task.FromResult(Ok ())
+        | Length n ->
+          this.parsePostData runtime.maxContentLength (Choice1Of2 (string n)) contentType
+          |> fun op -> op.AsTask()
+        | Chunked ->
+          task {
+            match! readChunkedBody runtime.maxContentLength with
+            | Ok body ->
+              _rawForm <- body
+              return Ok ()
+            | Result.Error e ->
+              return Result.Error e
+          }
       match postRes with
       | Result.Error e -> return Result.Error e
       | Ok () ->
@@ -485,20 +704,26 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
   member private this.requestFromHead (head : BufferedHead) : SocketOp<HttpRequest> =
     match head with
     | HeadParsed (struct (rawMethod, path, rawQuery, httpVersion)) ->
+      this.disarmDeadline()
       let header name = tryGetFirstWithComparison StringComparison.Ordinal requestHeaders name
       match header "host" with
       | null ->
         ValueTask<Result<HttpRequest,Error>>(Result.Error (InputDataError (None, "Missing 'Host' header")))
       | rawHost ->
-        if isNull (header "expect") && isNull (header "content-length") then
+        if isNull (header "expect") && isNull (header "content-length") && isNull (header "transfer-encoding") then
           ValueTask<Result<HttpRequest,Error>>(Ok (this.buildRequest httpVersion path rawHost rawMethod rawQuery))
         else
           ValueTask<Result<HttpRequest,Error>>(
             this.readRequestAsync (ValueSome (rawMethod, path, rawQuery, httpVersion)) true)
     | HeadFailed e ->
+      this.disarmDeadline()
       ValueTask<Result<HttpRequest,Error>>(Result.Error e)
     | HeadStreaming
     | HeadIncomplete ->
+      // The streaming parser waits for the rest of the head: keep it under the
+      // head deadline (`readRequestAsync` disarms it once the head is read).
+      if Volatile.Read(&headDeadline) = 0L || waitingIdle then
+        this.armDeadline Globals.requestHeadTimeout false
       ValueTask<Result<HttpRequest,Error>>(this.readRequestAsync ValueNone false)
 
   member this.readRequest () : SocketOp<HttpRequest> =
@@ -515,6 +740,16 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         match Http.HttpCode.tryParse status with 
         | (Choice1Of2 statusCode) ->
           let! _ = httpOutput.run HttpRequest.empty (Response.response statusCode (Globals.UTF8.GetBytes msg))
+          ()
+        | (Choice2Of2 _err) when status = 431 ->
+          // No HttpCode case for 431 (RFC 6585 §5).
+          let tooLarge (ctx : HttpContext) =
+            async.Return (Some { ctx with
+                                   response =
+                                     { ctx.response with
+                                         status = { code = 431; reason = "Request Header Fields Too Large" }
+                                         content = Bytes (Globals.UTF8.GetBytes msg) } })
+          let! _ = httpOutput.run HttpRequest.empty tooLarge
           ()
         | (Choice2Of2 _err) ->
           let! _ = httpOutput.run HttpRequest.empty (RequestErrors.BAD_REQUEST msg)
@@ -638,6 +873,30 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
             return Result.Error (Error.ConnectionError ex.Message)
     }
 
+  /// Arm the request-head deadline `timeout` from now (`idle`: waiting for the
+  /// first byte of a request). A zero or infinite timeout disarms it.
+  member private this.armDeadline (timeout : TimeSpan) (idle : bool) =
+    if timeout > TimeSpan.Zero && timeout <> Timeout.InfiniteTimeSpan then
+      waitingIdle <- idle
+      Volatile.Write(&headDeadline, Environment.TickCount64 + int64 timeout.TotalMilliseconds)
+    else
+      this.disarmDeadline()
+
+  member internal this.disarmDeadline () =
+    waitingIdle <- false
+    if Volatile.Read(&headDeadline) <> 0L then
+      lock deadlineLock (fun () -> headDeadline <- 0L)
+
+  /// Called by the pool's sweeper: shuts the connection down if its request-head
+  /// deadline has passed `now` (an Environment.TickCount64 value).
+  member internal this.expireDeadline (now : int64) =
+    let deadline = Volatile.Read(&headDeadline)
+    if deadline <> 0L && deadline <= now then
+      lock deadlineLock (fun () ->
+        if headDeadline <> 0L && headDeadline <= now then
+          headDeadline <- 0L
+          this.shutdown())
+
   member this.shutdown() =
       reader.cancelPendingReads()
       // Shutdown transport FIRST to unblock any waiting reads in readLoop
@@ -677,10 +936,16 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         this.resetRequest()
         try
           pendingHead <- reader.tryReadRequestHead requestHeaders
+          if pendingHead.IsHeadIncomplete then
+            // Idle until the next request starts, then under the head deadline.
+            this.armDeadline Globals.keepAliveTimeout true
           while flag && pendingHead.IsHeadIncomplete do
             let! received = reader.receive()
             match! reader.commitReceived received with
-            | Ok () -> pendingHead <- reader.tryReadRequestHead requestHeaders
+            | Ok () ->
+              pendingHead <- reader.tryReadRequestHead requestHeaders
+              if waitingIdle && pendingHead.IsHeadIncomplete then
+                this.armDeadline Globals.requestHeadTimeout false
             | Result.Error _ -> flag <- false
         with _ ->
           flag <- false
@@ -720,6 +985,9 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           do Console.WriteLine($"[Conn:{connectionId}] accept: Exception: {ex.Message}")
     finally
       shutdownOnCancel.Dispose()
+      // Before the connection goes back to the pool: the sweeper must not shut
+      // down the connection's next client for this client's deadline.
+      this.disarmDeadline()
       this.deleteTempFiles()
       // The reader pumps the inbound transport on demand from inside the request
       // loop, so by the time requestLoop has returned there is no background

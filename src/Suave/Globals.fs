@@ -155,6 +155,27 @@ let ServerHeader = "Server: Suave (https://suave.io)"
 
 let mutable verbose = false
 
+/// Largest total size, in bytes, of the header lines of an HTTP/1.x request
+/// (or of a multipart part, or of chunked-body trailers). A request whose
+/// headers are larger is answered with 431 and the connection is closed.
+/// Applies to every server in the process; set it before starting the server.
+/// Defaults to 64 KiB.
+let mutable maxRequestHeaderBytes = 65536
+
+/// How long an HTTP/1.x connection may stay idle, waiting for the first byte of
+/// its next request (or of its first one), before the server closes it.
+/// `Timeout.InfiniteTimeSpan` or zero disables it. Applies to every server in
+/// the process; set it before starting the server. Defaults to 2 minutes.
+let mutable keepAliveTimeout = TimeSpan.FromMinutes 2.
+
+/// How long a client may take to send the request line and headers of an
+/// HTTP/1.x request once it has started sending them. A connection that has not
+/// sent the complete head by then is closed, so a client that trickles its
+/// headers cannot hold a connection open. The request body is not covered.
+/// `Timeout.InfiniteTimeSpan` or zero disables it. Applies to every server in
+/// the process; set it before starting the server. Defaults to 30 seconds.
+let mutable requestHeadTimeout = TimeSpan.FromSeconds 30.
+
 /// Where Suave writes its own console messages, such as the startup banner
 /// and "Stopping TCP server". `None` (the default) means `Console.Out` at the
 /// time of writing. Set it to `Some TextWriter.Null` to silence them, e.g. in a
