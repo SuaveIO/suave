@@ -119,6 +119,22 @@ let createPools listenSocket binding maxOps runtime cancellationToken bufferSize
     let connection = createConnectionFacade tracker connectionPool listenSocket binding runtime cancellationToken bufferSize webpart
     connectionPool.Push connection
 
+  // Once a second, close the connections whose request-head deadline
+  // (`Globals.keepAliveTimeout`, `Globals.requestHeadTimeout`) has passed.
+  // Connections only record a deadline, which keeps the request path free of
+  // timers; this loop enforces it. Stops with the server.
+  let sweepDeadlines () : Task =
+    task {
+      try
+        while not cancellationToken.IsCancellationRequested do
+          do! Task.Delay(1000, cancellationToken)
+          let now = Environment.TickCount64
+          for active in tracker.GetActiveConnections() do
+            try active.connection.expireDeadline now with _ -> ()
+      with _ -> ()
+    }
+  sweepDeadlines () |> ignore
+
   // Launch background health checker if enabled
   if healthCheckEnabled then
     let healthCheckerConfig : Suave.ConnectionHealthChecker.HealthCheckerConfig = {

@@ -560,6 +560,8 @@ let requestHeadParsingTests cfg =
   let app =
     choose [
       path "/body" >=> request (fun r -> OK ("body:" + Encoding.UTF8.GetString r.rawForm))
+      path "/parts" >=> request (fun r ->
+        OK ("parts:" + String.concat ";" (r.multiPartFields |> Seq.map (fun (k, v) -> k + "=" + v))))
       path "/headers"
         >=> Writers.addHeader "content-type" "text/plain"
         >=> Writers.addHeader "X-Custom-Name" "custom value"
@@ -692,4 +694,191 @@ let requestHeadParsingTests cfg =
       withServer (fun () ->
         let response = exchange [ get "/bad" "no colon here\r\n" ] 1
         Expect.stringContains response "HTTP/1.1 400" "Malformed header rejected")
+
+    // Request framing (RFC 9112 §6): anything a front proxy could read
+    // differently is refused and the connection closed, so the bytes after it
+    // are never parsed as another request.
+
+    testCase "a chunked body is decoded before the next pipelined request" <| fun _ ->
+      withServer (fun () ->
+        let post =
+          "POST /body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+          + "5;name=value\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n"
+        let response = exchange [ post + get "/next" "X-Test: after-chunked\r\n" ] 2
+        Expect.stringContains response "body:hello world" "Chunked body decoded"
+        Expect.stringContains response "GET|/next||after-chunked|2" "Next request parsed")
+
+    testCase "a chunked body split across reads is decoded" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchange [ "POST /body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nab"; "c\r\n"; "0\r\n\r\n" ] 1
+        Expect.stringContains response "body:abc" "Chunked body decoded")
+
+    testCase "Transfer-Encoding with Content-Length is refused" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchangeUntilClose
+            ("POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+             + get "/smuggled" "")
+        Expect.stringContains response "HTTP/1.1 400" "Ambiguous framing rejected"
+        Expect.isFalse (response.Contains "/smuggled") "Bytes after it are not parsed as a request")
+
+    testCase "an unsupported Transfer-Encoding is refused with 501" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchangeUntilClose "POST /body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+        Expect.stringContains response "HTTP/1.1 501" "Unsupported coding rejected")
+
+    testCase "Transfer-Encoding in an HTTP/1.0 request is refused" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchangeUntilClose "POST /body HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        Expect.stringContains response "HTTP/1.1 400" "HTTP/1.0 Transfer-Encoding rejected")
+
+    testCase "a malformed chunk size is refused" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchangeUntilClose "POST /body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nhello\r\n0\r\n\r\n"
+        Expect.stringContains response "HTTP/1.1 400" "Bad chunk size rejected")
+
+    testCase "a malformed or conflicting Content-Length is refused" <| fun _ ->
+      withServer (fun () ->
+        for contentLength in [ "Content-Length: +5"; "Content-Length: -1"; "Content-Length: 5x"
+                               "Content-Length: 5, 6"; "Content-Length: 5\r\nContent-Length: 6" ] do
+          let response =
+            exchangeUntilClose
+              (sprintf "POST /body HTTP/1.1\r\nHost: localhost\r\n%s\r\n\r\nhello" contentLength + get "/smuggled" "")
+          Expect.stringContains response "HTTP/1.1 400" (sprintf "%s rejected" contentLength)
+          Expect.isFalse (response.Contains "/smuggled") (sprintf "%s: nothing parsed after it" contentLength))
+
+    testCase "repeated equal Content-Length values are accepted" <| fun _ ->
+      withServer (fun () ->
+        let post = "POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5, 5\r\nContent-Length: 5\r\n\r\nhello"
+        let response = exchange [ post ] 1
+        Expect.stringContains response "body:hello" "Body read")
+
+    testCase "a Content-Length over maxContentLength is refused without 100 Continue" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchangeUntilClose
+            (sprintf "POST /body HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n" Int32.MaxValue)
+        Expect.stringContains response "HTTP/1.1 413" "Oversized body refused"
+        Expect.isFalse (response.Contains "100 Continue") "No 100 Continue before refusing")
+
+    testCase "Expect: 100-continue is matched case-insensitively" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchange [ "POST /body HTTP/1.1\r\nHost: localhost\r\nExpect: 100-Continue\r\nContent-Length: 5\r\n\r\n"; "hello" ] 2
+        Expect.stringContains response "HTTP/1.1 100 Continue" "100 Continue sent"
+        Expect.stringContains response "body:hello" "Body read")
+
+    testCase "whitespace before a header colon is refused" <| fun _ ->
+      withServer (fun () ->
+        let response = exchangeUntilClose "POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length : 5\r\n\r\nhello"
+        Expect.stringContains response "HTTP/1.1 400" "Space before colon rejected")
+
+    testCase "a folded header line is refused" <| fun _ ->
+      withServer (fun () ->
+        let response = exchangeUntilClose (get "/fold" "X-Test: one\r\n two\r\n")
+        Expect.stringContains response "HTTP/1.1 400" "obs-fold rejected")
+
+    testCase "headers larger than maxRequestHeaderBytes are refused with 431" <| fun _ ->
+      withServer (fun () ->
+        let filler = String.replicate 70 (sprintf "X-Filler: %s\r\n" (String.replicate 1000 "f"))
+        let response = exchangeUntilClose (get "/huge" filler)
+        Expect.stringContains response "HTTP/1.1 431 Request Header Fields Too Large" "Oversized headers rejected")
+
+    testCase "a multipart body longer than its Content-Length is refused" <| fun _ ->
+      withServer (fun () ->
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n" + String.replicate 1000 "x" + "\r\n--b--\r\n"
+        let response =
+          exchangeUntilClose
+            ("POST /parts HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 100\r\n\r\n" + body)
+        Expect.stringContains response "HTTP/1.1 400" "Overlong multipart rejected"
+        Expect.isFalse (response.Contains "parts:") "Web part not run")
+
+    testCase "a multipart epilogue is skipped before the next pipelined request" <| fun _ ->
+      withServer (fun () ->
+        // The closing delimiter need not be followed by CRLF; an epilogue may follow it.
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nvalue\r\n--b--epilogue"
+        let post =
+          sprintf "POST /parts HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: %d\r\n\r\n%s" body.Length body
+        let response = exchange [ post + get "/next" "X-Test: after-multipart\r\n" ] 2
+        Expect.stringContains response "parts:f=value" "Multipart parsed"
+        Expect.stringContains response "GET|/next||after-multipart|2" "Next request parsed")
+
+    testCase "a chunked multipart body is refused with 411" <| fun _ ->
+      withServer (fun () ->
+        let response =
+          exchangeUntilClose
+            "POST /parts HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        Expect.stringContains response "HTTP/1.1 411" "Chunked multipart rejected")
+  ]
+
+[<Tests>]
+let requestDeadlineTests cfg =
+  let ip, port =
+    let binding = SuaveConfig.firstBinding cfg
+    binding.socketBinding.ip,
+    int binding.socketBinding.port
+
+  /// Connect, send `data`, and return how long the server took to close the
+  /// connection (or 10 s if it did not), with what it sent.
+  let timeToClose (data : string) =
+    use socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+    socket.ReceiveTimeout <- 10000
+    socket.Connect(IPEndPoint(ip, port))
+    if data.Length > 0 then socket.Send(Encoding.ASCII.GetBytes data) |> ignore
+    let watch = Diagnostics.Stopwatch.StartNew()
+    let received = StringBuilder()
+    let buffer = Array.zeroCreate<byte> 4096
+    let mutable closed = false
+    while not closed do
+      let n = try socket.Receive buffer with :? SocketException -> 0
+      if n = 0 then closed <- true
+      else received.Append(Encoding.ASCII.GetString(buffer, 0, n)) |> ignore
+    watch.Elapsed, received.ToString()
+
+  /// Run `f` on a running server with the process-wide timeouts set to 1 s.
+  let withShortTimeouts f =
+    let keepAlive, head = Globals.keepAliveTimeout, Globals.requestHeadTimeout
+    Globals.keepAliveTimeout <- TimeSpan.FromSeconds 1.
+    Globals.requestHeadTimeout <- TimeSpan.FromSeconds 1.
+    let ctx = runWith cfg (Successful.OK "ok")
+    try f ()
+    finally
+      disposeContext ctx
+      Globals.keepAliveTimeout <- keepAlive
+      Globals.requestHeadTimeout <- head
+
+  testSequenced <| testList "request head deadlines" [
+    testCase "an idle connection is closed after keepAliveTimeout" <| fun _ ->
+      withShortTimeouts (fun () ->
+        let elapsed, received = timeToClose ""
+        Expect.isLessThan elapsed (TimeSpan.FromSeconds 5.) "Idle connection closed"
+        Expect.equal received "" "Nothing sent")
+
+    testCase "a connection that never finishes its head is closed after requestHeadTimeout" <| fun _ ->
+      withShortTimeouts (fun () ->
+        let elapsed, received = timeToClose "GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: "
+        Expect.isLessThan elapsed (TimeSpan.FromSeconds 5.) "Trickling head closed"
+        Expect.equal received "" "Nothing sent")
+
+    testCase "a keep-alive connection is closed once idle after its response" <| fun _ ->
+      withShortTimeouts (fun () ->
+        let elapsed, received = timeToClose "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        Expect.stringContains received "HTTP/1.1 200 OK" "Request answered"
+        Expect.isLessThan elapsed (TimeSpan.FromSeconds 5.) "Then closed when idle")
+
+    testCase "a body slower than requestHeadTimeout is not cut off" <| fun _ ->
+      withShortTimeouts (fun () ->
+        use socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        socket.ReceiveTimeout <- 10000
+        socket.Connect(IPEndPoint(ip, port))
+        socket.Send(Encoding.ASCII.GetBytes "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab") |> ignore
+        Threading.Thread.Sleep 2500
+        socket.Send(Encoding.ASCII.GetBytes "cd") |> ignore
+        let buffer = Array.zeroCreate<byte> 4096
+        let n = socket.Receive buffer
+        Expect.stringContains (Encoding.ASCII.GetString(buffer, 0, n)) "HTTP/1.1 200 OK" "Body completed after the head deadline")
   ]
