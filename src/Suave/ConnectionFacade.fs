@@ -141,6 +141,10 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
   // True while armed for `Globals.keepAliveTimeout` (no byte of the next
   // request yet) rather than `Globals.requestHeadTimeout`.
   let mutable waitingIdle = false
+  // While a request body is read: `reader.bytesReceived` when its deadline was
+  // armed, so the sweeper can extend the deadline by the bytes received since
+  // (`Globals.minRequestBodyDataRate`). -1 otherwise.
+  let mutable bodyBytesBase = -1L
 
   let readFilePart boundary (headerParams : Dictionary<string,string>) fieldName contentType : SocketOp<HttpUpload option> =
     // Extract the filename from header params BEFORE opening any stream so that sink
@@ -643,6 +647,9 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         ()
       | _ -> ()
 
+      match framing with
+      | NoBody -> ()
+      | _ -> this.armBodyDeadline()
       let! postRes =
         match framing with
         | NoBody ->
@@ -659,6 +666,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
             | Result.Error e ->
               return Result.Error e
           }
+      this.disarmDeadline()
       match postRes with
       | Result.Error e -> return Result.Error e
       | Ok () ->
@@ -878,23 +886,44 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
   member private this.armDeadline (timeout : TimeSpan) (idle : bool) =
     if timeout > TimeSpan.Zero && timeout <> Timeout.InfiniteTimeSpan then
       waitingIdle <- idle
+      Volatile.Write(&bodyBytesBase, -1L)
       Volatile.Write(&headDeadline, Environment.TickCount64 + int64 timeout.TotalMilliseconds)
     else
       this.disarmDeadline()
 
+  /// Arm the request-body deadline: `Globals.requestBodyTimeout` from now,
+  /// extended by the sweeper for every byte received from here on.
+  member private this.armBodyDeadline () =
+    this.armDeadline Globals.requestBodyTimeout false
+    if Volatile.Read(&headDeadline) <> 0L then
+      Volatile.Write(&bodyBytesBase, reader.bytesReceived)
+
   member internal this.disarmDeadline () =
     waitingIdle <- false
     if Volatile.Read(&headDeadline) <> 0L then
-      lock deadlineLock (fun () -> headDeadline <- 0L)
+      lock deadlineLock (fun () ->
+        headDeadline <- 0L
+        bodyBytesBase <- -1L)
+
+  /// The armed deadline, extended while a body is read by the time
+  /// `Globals.minRequestBodyDataRate` allows for the bytes received; 0 when none.
+  member private this.effectiveDeadline () =
+    let deadline = Volatile.Read(&headDeadline)
+    let bodyBase = Volatile.Read(&bodyBytesBase)
+    let rate = Globals.minRequestBodyDataRate
+    if deadline = 0L || bodyBase < 0L || rate <= 0 then deadline
+    else deadline + (max 0L (reader.bytesReceived - bodyBase)) * 1000L / int64 rate
 
   /// Called by the pool's sweeper: shuts the connection down if its request-head
-  /// deadline has passed `now` (an Environment.TickCount64 value).
+  /// or request-body deadline has passed `now` (an Environment.TickCount64 value).
   member internal this.expireDeadline (now : int64) =
-    let deadline = Volatile.Read(&headDeadline)
+    let deadline = this.effectiveDeadline()
     if deadline <> 0L && deadline <= now then
       lock deadlineLock (fun () ->
-        if headDeadline <> 0L && headDeadline <= now then
+        let deadline = this.effectiveDeadline()
+        if deadline <> 0L && deadline <= now then
           headDeadline <- 0L
+          bodyBytesBase <- -1L
           this.shutdown())
 
   member this.shutdown() =

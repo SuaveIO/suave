@@ -882,3 +882,104 @@ let requestDeadlineTests cfg =
         let n = socket.Receive buffer
         Expect.stringContains (Encoding.ASCII.GetString(buffer, 0, n)) "HTTP/1.1 200 OK" "Body completed after the head deadline")
   ]
+
+[<Tests>]
+let requestBodyDeadlineAndConnectionLimitTests cfg =
+  let ip, port =
+    let binding = SuaveConfig.firstBinding cfg
+    binding.socketBinding.ip,
+    int binding.socketBinding.port
+
+  let connect () =
+    let socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+    socket.ReceiveTimeout <- 10000
+    socket.Connect(IPEndPoint(ip, port))
+    socket
+
+  let send (socket : Socket) (data : string) = socket.Send(Encoding.ASCII.GetBytes data) |> ignore
+
+  /// Everything the server sends until it closes the connection, and how long that took.
+  let readToClose (socket : Socket) =
+    let watch = Diagnostics.Stopwatch.StartNew()
+    let received = StringBuilder()
+    let buffer = Array.zeroCreate<byte> 4096
+    let mutable closed = false
+    while not closed do
+      let n = try socket.Receive buffer with :? SocketException -> 0
+      if n = 0 then closed <- true
+      else received.Append(Encoding.ASCII.GetString(buffer, 0, n)) |> ignore
+    watch.Elapsed, received.ToString()
+
+  /// Run `f` on a server started after the body settings and connection limit
+  /// are set, restoring them afterwards.
+  let withSettings (bodyTimeout : TimeSpan) (rate : int) (connections : int) f =
+    let saved = Globals.requestBodyTimeout, Globals.minRequestBodyDataRate, Globals.maxConnections
+    Globals.requestBodyTimeout <- bodyTimeout
+    Globals.minRequestBodyDataRate <- rate
+    Globals.maxConnections <- connections
+    let ctx = runWith cfg (request (fun r -> Successful.OK (sprintf "got %d" r.rawForm.Length)))
+    try f ()
+    finally
+      disposeContext ctx
+      let timeout, rate, limit = saved
+      Globals.requestBodyTimeout <- timeout
+      Globals.minRequestBodyDataRate <- rate
+      Globals.maxConnections <- limit
+
+  testSequenced <| testList "request body deadlines and connection limit" [
+    testCase "a body that stops arriving is closed after requestBodyTimeout" <| fun _ ->
+      withSettings (TimeSpan.FromSeconds 1.) 240 0 (fun () ->
+        use socket = connect ()
+        send socket "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nsome"
+        let elapsed, received = readToClose socket
+        Expect.isLessThan elapsed (TimeSpan.FromSeconds 5.) "Stalled body closed"
+        Expect.equal received "" "Nothing sent")
+
+    testCase "a body arriving above minRequestBodyDataRate may take longer than requestBodyTimeout" <| fun _ ->
+      withSettings (TimeSpan.FromSeconds 1.) 100 0 (fun () ->
+        use socket = connect ()
+        send socket "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 500\r\nConnection: close\r\n\r\n"
+        for _ in 1 .. 5 do
+          send socket (String('x', 100))
+          Threading.Thread.Sleep 500
+        let _, received = readToClose socket
+        Expect.stringContains received "got 500" "Body completed after 2.5 s at 200 bytes/s")
+
+    testCase "with no minimum rate requestBodyTimeout bounds the whole body" <| fun _ ->
+      withSettings (TimeSpan.FromSeconds 1.) 0 0 (fun () ->
+        use socket = connect ()
+        send socket "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\n"
+        let watch = Diagnostics.Stopwatch.StartNew()
+        let mutable sending = true
+        while sending && watch.Elapsed < TimeSpan.FromSeconds 6. do
+          try
+            send socket (String('x', 10))
+            Threading.Thread.Sleep 200
+          with _ -> sending <- false
+        let _, received = readToClose socket
+        Expect.isLessThan watch.Elapsed (TimeSpan.FromSeconds 6.) "Closed while the body was still arriving"
+        Expect.equal received "" "Nothing sent")
+
+    testCase "maxConnections holds further clients until a connection closes" <| fun _ ->
+      withSettings Threading.Timeout.InfiniteTimeSpan 240 2 (fun () ->
+        use first = connect ()
+        use second = connect ()
+        send first "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        send second "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let buffer = Array.zeroCreate<byte> 4096
+        for socket in [ first; second ] do
+          let n = socket.Receive buffer
+          Expect.stringContains (Encoding.ASCII.GetString(buffer, 0, n)) "200 OK" "Served within the limit"
+        // Both stay open (keep-alive), so a third client is not accepted yet.
+        use third = connect ()
+        send third "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        third.ReceiveTimeout <- 1500
+        let waited =
+          try third.Receive buffer |> ignore; false
+          with :? SocketException -> true
+        Expect.isTrue waited "Third client waits while two connections are open"
+        first.Close()
+        third.ReceiveTimeout <- 10000
+        let _, received = readToClose third
+        Expect.stringContains received "200 OK" "Third client served once a connection closed")
+  ]

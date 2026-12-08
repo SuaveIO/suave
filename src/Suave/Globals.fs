@@ -176,6 +176,30 @@ let mutable keepAliveTimeout = TimeSpan.FromMinutes 2.
 /// the process; set it before starting the server. Defaults to 30 seconds.
 let mutable requestHeadTimeout = TimeSpan.FromSeconds 30.
 
+/// How long a client may take to start sending an HTTP/1.x request body before
+/// `minRequestBodyDataRate` applies; together they bound how long the body may
+/// take. The allowance starts once the head has been read (and any
+/// `100 Continue` sent), and a connection whose body is late is closed.
+/// `Timeout.InfiniteTimeSpan` or zero disables the limit. Applies to every
+/// server in the process; set it before starting the server. Defaults to 30
+/// seconds.
+let mutable requestBodyTimeout = TimeSpan.FromSeconds 30.
+
+/// The slowest average rate, in bytes per second, at which an HTTP/1.x request
+/// body may arrive: each byte received extends the `requestBodyTimeout`
+/// allowance by 1/rate seconds, so a large upload over a slow link completes
+/// while a client that trickles its body is cut off. Zero or less makes
+/// `requestBodyTimeout` a limit on the whole body. Applies to every server in
+/// the process; set it before starting the server. Defaults to 240.
+let mutable minRequestBodyDataRate = 240
+
+/// The most connections a binding serves at once. While it has this many open,
+/// it stops accepting, and new clients wait in the operating system's listen
+/// backlog until one closes. Zero or less means no limit. Applies to every
+/// binding in the process (each counts its own connections); set it before
+/// starting the server. Defaults to 0, no limit.
+let mutable maxConnections = 0
+
 /// Where Suave writes its own console messages, such as the startup banner
 /// and "Stopping TCP server". `None` (the default) means `Console.Out` at the
 /// time of writing. Set it to `Some TextWriter.Null` to silence them, e.g. in a

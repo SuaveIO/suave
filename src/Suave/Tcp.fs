@@ -330,11 +330,21 @@ let private runAcceptor
       (connectionPool: Suave.Sockets.ConcurrentPool<ConnectionFacade>)
       (runtime: HttpRuntime)
       (inflight: InflightConnections)
+      (slots: SemaphoreSlim option)
       (cancellationToken: CancellationToken) : Task =
   task {
     try
       while not(cancellationToken.IsCancellationRequested) do
+          // A slot is taken before accepting (see `Globals.maxConnections`), so
+          // at the limit clients wait in the listen backlog. It is released when
+          // the connection's task ends, or here if accepting fails.
+          let mutable holdingSlot = false
           try
+            match slots with
+            | Some s ->
+              do! s.WaitAsync(cancellationToken)
+              holdingSlot <- true
+            | None -> ()
             let! acceptedSocket = listenSocket.AcceptAsync(cancellationToken)
 
             // Only pop a connection AFTER we have an accepted socket
@@ -352,12 +362,19 @@ let private runAcceptor
               Task.Run<unit>(
                 Func<Task<unit>>(fun () -> serveConnection acceptedSocket connection connectionPool runtime cancellationToken),
                 CancellationToken.None)
+            holdingSlot <- false
             connectionTask.ContinueWith(
-              Action<Task<unit>>(fun _ -> inflight.Leave()),
+              Action<Task<unit>>(fun _ ->
+                inflight.Leave()
+                match slots with
+                | Some s -> s.Release() |> ignore
+                | None -> ()),
               CancellationToken.None,
               TaskContinuationOptions.ExecuteSynchronously,
               TaskScheduler.Default) |> ignore
           with ex ->
+            if holdingSlot then
+              slots |> Option.iter (fun s -> s.Release() |> ignore)
             if Globals.verbose then
               Globals.writeMessage $"TCP server accept exception: {ex}"
     with
@@ -430,6 +447,10 @@ let runServerEx acceptorCount maxConcurrentOps bufferSize (binding: SocketBindin
             createPools s runtime.matchedBinding maxConcurrentOps runtime cancellationToken bufferSize webpart healthCheckEnabled healthCheckIntervalMs maxConnectionAgeSeconds)
 
       let inflight = InflightConnections()
+      // Shared by this binding's acceptors: `Globals.maxConnections` is per binding.
+      let slots =
+        let limit = Globals.maxConnections
+        if limit > 0 then Some (new SemaphoreSlim(limit, limit)) else None
 
       let acceptorTasks =
         Array.init effective (fun i ->
@@ -437,7 +458,7 @@ let runServerEx acceptorCount maxConcurrentOps bufferSize (binding: SocketBindin
           let pool = pools.[i]
           // Spin each acceptor on the threadpool independently so they don't
           // serialise on the orchestrator's thread.
-          Task.Run(Func<Task>(fun () -> runAcceptor s pool runtime inflight cancellationToken)))
+          Task.Run(Func<Task>(fun () -> runAcceptor s pool runtime inflight slots cancellationToken)))
 
       try
         do! Task.WhenAll(acceptorTasks)

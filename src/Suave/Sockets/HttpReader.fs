@@ -235,6 +235,8 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
   // parser cannot read past the request's Content-Length. Unlimited otherwise.
   let mutable readLimited = false
   let mutable readRemaining = Int64.MaxValue
+  // Total bytes received from the transport (see `bytesReceived`).
+  let mutable totalReceived = 0L
 
   static let bodyOverrun =
     InputDataError (Some 400, "Bad Request: body longer than its Content-Length")
@@ -277,11 +279,16 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
   member x.receive () : SocketOp<int> =
     transport.read (pipe.Writer.GetMemory())
 
+  /// Bytes received from the transport so far; only differences are meaningful.
+  /// Read by the deadline sweeper to measure a request body's arrival rate.
+  member internal x.bytesReceived = System.Threading.Volatile.Read(&totalReceived)
+
   /// Make the bytes of a completed `receive` available to the pipe reader.
   member x.commitReceived (received : Result<int,Error>) : SocketOp<unit> =
     match received with
     | Ok bytesRead ->
       if bytesRead > 0 then
+        System.Threading.Volatile.Write(&totalReceived, totalReceived + int64 bytesRead)
         pipe.Writer.Advance(bytesRead)
         // Try to also complete the flush synchronously. PipeWriter.FlushAsync returns
         // ValueTask<FlushResult>; in steady state on a localhost benchmark this is the
