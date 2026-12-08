@@ -378,7 +378,8 @@ module WebSocket =
       | Choice1Of2 webSocketKey ->
         let! subprotocol =
           match ctx.request.header "sec-websocket-protocol" with
-          | Choice1Of2 webSocketProtocol -> choose (webSocketProtocol.Split [|','|]) ctx
+          | Choice1Of2 webSocketProtocol ->
+            choose (webSocketProtocol.Split(',', StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries)) ctx
           | _ -> async.Return None
 
         let! a = (handShakeAux subprotocol webSocketKey continuation ctx).AsTask()

@@ -275,6 +275,10 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
     | (_, 100)
     | (_, 101)
     | (_, 204)
+    // A 304 may only carry the Content-Length the 200 would have had (RFC
+    // 9110 §8.6), which is not known here: `0` would make a cache replace the
+    // stored length, so none is sent.
+    | (_, 304)
     | (HttpMethod.CONNECT, 201)
     | (HttpMethod.CONNECT, 202)
     | (HttpMethod.CONNECT, 203)
@@ -496,7 +500,7 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
       if context.request.``method`` = HttpMethod.HEAD then false
       else
         match context.request.``method``, context.response.status.code with
-        | (_, 100) | (_, 101) | (_, 204) -> false
+        | (_, 100) | (_, 101) | (_, 204) | (_, 304) -> false
         | (HttpMethod.CONNECT, 201)
         | (HttpMethod.CONNECT, 202)
         | (HttpMethod.CONNECT, 203)
@@ -522,6 +526,12 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
           conn.appendSpanUnsafe (System.ReadOnlySpan<byte>(content))
         true
 
+  /// Whether the response to this request may have a body: not for HEAD, nor
+  /// for 1xx, 204 and 304 responses (RFC 9110 §6.4.1).
+  static member private bodyAllowed (context : HttpContext) =
+    let code = context.response.status.code
+    context.request.``method`` <> HttpMethod.HEAD && code >= 200 && code <> 204 && code <> 304
+
   member this.writeContent writePreamble context content =
     match content with
     | Bytes b -> task {
@@ -537,7 +547,7 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
         // http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.13
         // https://tools.ietf.org/html/rfc7230#section-3.3.2
         do! this.writeContentLengthHeader content context
-        if context.request.``method`` <> HttpMethod.HEAD && content.Length > 0 then
+        if HttpOutput.bodyAllowed context && content.Length > 0 then
           do! this.Connection.asyncWriteBufferedBytes content
           do! this.Connection.flush()
         else
@@ -554,7 +564,7 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
           // http://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.13
           // https://tools.ietf.org/html/rfc7230#section-3.3.2
           do! this.writeContentLengthHeader content context
-          if context.request.``method`` <> HttpMethod.HEAD && content.Length > 0 then
+          if HttpOutput.bodyAllowed context && content.Length > 0 then
             do! this.Connection.asyncWriteBufferedBytes content
             do! this.Connection.flush()
           else
@@ -639,10 +649,30 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
   /// persists unless it lists "close"; an HTTP/1.0 one only if it lists "keep-alive".
   static member private keepAlive (ctx : HttpContext) =
     let conn = ctx.request.headerOrNull "connection"
-    if ctx.request.httpVersion.Equals("HTTP/1.1") then
-      isNull conn || not (String.containsTokenOrdinalCI "close" conn)
-    else
-      not (isNull conn) && String.containsTokenOrdinalCI "keep-alive" conn
+    let requested =
+      if ctx.request.httpVersion.Equals("HTTP/1.1") then
+        isNull conn || not (String.containsTokenOrdinalCI "close" conn)
+      else
+        not (isNull conn) && String.containsTokenOrdinalCI "keep-alive" conn
+    // A web part that answers with `Connection: close` ends the connection
+    // too, as the client has been told it will.
+    requested && not (HttpOutput.responseCloses ctx.response.headers)
+
+  /// True when the response's own Connection header lists "close".
+  static member private responseCloses (headers : (string * string) list) =
+    let mutable rest = headers
+    let mutable closes = false
+    while not closes && not (List.isEmpty rest) do
+      let name, value = List.head rest
+      if String.equalsOrdinalCI name "connection" && String.containsTokenOrdinalCI "close" value then
+        closes <- true
+      rest <- List.tail rest
+    closes
+
+  /// The response when no web part handled the request.
+  static member val private notFound =
+    { status = HTTP_404.status; headers = []; writePreamble = true
+      content = Bytes (Globals.UTF8.GetBytes HTTP_404.message) }
 
   /// A server closing an HTTP/1.1 connection after the client sent "close"
   /// SHOULD say so (RFC 9112 §9.6), unless the web part already set Connection.
@@ -669,7 +699,11 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
           do! this.writeResponse ctx
           return Ok (HttpOutput.keepAlive ctx)
         | None ->
-          return Ok (false)
+          // No web part handled the request: answer 404 rather than close
+          // the connection without a response.
+          let ctx = { freshContext with response = HttpOutput.notFound }
+          do! this.writeResponse ctx
+          return Ok (HttpOutput.keepAlive ctx)
       with ex ->
         return Result.Error(Error.ConnectionError ex.Message)
     }
@@ -684,15 +718,17 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
       if not webPartResult.IsCompletedSuccessfully then
         ValueTask<Result<bool,Error>>(this.finishRun webPartResult)
       else
-        match webPartResult.Result with
-        | Some ctx ->
-          let written = this.writeResponse ctx
-          if written.IsCompletedSuccessfully then
-            ValueTask<Result<bool,Error>>(Ok (HttpOutput.keepAlive ctx))
-          else
-            ValueTask<Result<bool,Error>>(this.finishWrite written ctx)
-        | None ->
-          ValueTask<Result<bool,Error>>(Ok false)
+        let ctx =
+          match webPartResult.Result with
+          | Some ctx -> ctx
+          // No web part handled the request: answer 404 rather than close
+          // the connection without a response.
+          | None -> { freshContext with response = HttpOutput.notFound }
+        let written = this.writeResponse ctx
+        if written.IsCompletedSuccessfully then
+          ValueTask<Result<bool,Error>>(Ok (HttpOutput.keepAlive ctx))
+        else
+          ValueTask<Result<bool,Error>>(this.finishWrite written ctx)
     with ex ->
       ValueTask<Result<bool,Error>>(Result.Error(Error.ConnectionError ex.Message))
 

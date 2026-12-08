@@ -421,17 +421,127 @@ let responseHeadValidation cfg =
       Expect.isFalse (body.Contains "<script>") "the location must not become markup"
       Expect.stringContains body "&quot;&gt;&lt;script&gt;" "the location should be HTML-encoded"
 
-    testCase "directory listings HTML-encode names and list hidden directories" <| fun _ ->
+    testCase "directory listings HTML-encode names and leave out dot-files" <| fun _ ->
       let root = Path.Combine(Path.GetTempPath(), "suave-dir-" + Guid.NewGuid().ToString("N"))
       Directory.CreateDirectory(Path.Combine(root, ".hidden")) |> ignore
+      File.WriteAllText(Path.Combine(root, ".env"), "SECRET=1")
       let hostile = if Path.DirectorySeparatorChar = '/' then "<img src=x onerror=alert(1)>.txt" else "a&b.txt"
       File.WriteAllText(Path.Combine(root, hostile), "x")
       try
         let response = get cfg (Files.dir root) "/"
         Expect.stringStarts response "HTTP/1.1 200 " "the listing should be served"
-        Expect.stringContains response ".hidden" "a hidden directory should be listed"
+        Expect.isFalse (response.Contains ".hidden") "a dot-directory should not be listed"
+        Expect.isFalse (response.Contains ".env") "a dot-file should not be listed"
         Expect.stringContains response (Net.WebUtility.HtmlEncode hostile) "the file name should be HTML-encoded"
         Expect.isFalse (response.Contains "<img") "the file name must not become markup"
       finally
         Directory.Delete(root, true)
+  ]
+
+[<Tests>]
+let requestResponseCorrectness cfg =
+  /// Send `request` as is and return everything the server sends until it
+  /// closes the connection (or 5 s pass).
+  let rawExchange config app (request : string) =
+    let ctx = runWith config app
+    withContext (fun _ ->
+      let binding = SuaveConfig.firstBinding config
+      use client = new TcpClient(string binding.socketBinding.ip, int binding.socketBinding.port)
+      client.ReceiveTimeout <- 5000
+      use stream = client.GetStream()
+      let bytes = ASCII.bytes request
+      stream.Write(bytes, 0, bytes.Length)
+      let received = Text.StringBuilder()
+      let buffer = Array.zeroCreate<byte> 4096
+      let mutable closed = false
+      while not closed do
+        let n = try stream.Read(buffer, 0, buffer.Length) with _ -> -1
+        if n <= 0 then closed <- true
+        else received.Append(Text.Encoding.UTF8.GetString(buffer, 0, n)) |> ignore
+      received.ToString()) ctx
+
+  let get path headers =
+    sprintf "GET %s HTTP/1.1\r\nHost: localhost\r\n%sConnection: close\r\n\r\n" path
+      (headers |> List.map (fun (k, v) -> k + ": " + v + "\r\n") |> String.concat "")
+
+  let body (response : string) = response.Substring(response.IndexOf "\r\n\r\n" + 4)
+
+  /// A temp file with a fixed modification time, for conditional requests.
+  let withFile f =
+    let path = Path.Combine(Path.GetTempPath(), "suave-cond-" + Guid.NewGuid().ToString("N") + ".txt")
+    File.WriteAllText(path, "0123456789")
+    File.SetLastWriteTimeUtc(path, DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc))
+    try f path finally File.Delete path
+
+  let lastModified (path : string) = DateTimeOffset(FileInfo(path).LastWriteTime).ToString("R")
+
+  testList "request and response correctness" [
+    testCase "request.path decodes percent-escapes but keeps '+'" <| fun _ ->
+      let response = rawExchange cfg (request (fun r -> OK r.path)) (get "/c%2B%2B/a+b" [])
+      Expect.equal (body response) "/c++/a+b" "path"
+
+    testCase "request.host handles bracketed IPv6 literals" <| fun _ ->
+      let host raw = { HttpRequest.empty with rawHost = raw }.host
+      Expect.equal (host "[::1]") "[::1]" "IPv6 without port"
+      Expect.equal (host "[::1]:8080") "[::1]" "IPv6 with port"
+      Expect.equal (host "example.com:8080") "example.com" "name with port"
+      Expect.equal (host "example.com") "example.com" "name"
+
+    testCase "a web part's Connection: close ends the connection" <| fun _ ->
+      let request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+      let watch = Diagnostics.Stopwatch.StartNew()
+      let response = rawExchange cfg (setHeader "Connection" "close" >=> OK "bye") request
+      Expect.stringContains response "bye" "response sent"
+      Expect.isLessThan watch.Elapsed (TimeSpan.FromSeconds 4.) "then the server closed the connection"
+
+    testCase "a request no web part handles gets 404 and the connection stays usable" <| fun _ ->
+      let unhandled : WebPart = fun _ -> async.Return None
+      let pipelined = "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n" + get "/b" []
+      let response = rawExchange cfg unhandled pipelined
+      let count = response.Split("HTTP/1.1 404 ").Length - 1
+      Expect.equal count 2 "both requests answered with 404"
+
+    testCase "a 304 has no Content-Length" <| fun _ ->
+      withFile (fun path ->
+        let response = rawExchange cfg (Files.file path) (get "/" [ "If-None-Match", Files.fileEtag path ])
+        Expect.stringStarts response "HTTP/1.1 304 " "not modified"
+        Expect.isFalse (response.ToLowerInvariant().Contains "content-length") "no Content-Length")
+
+    testCase "If-Modified-Since is ignored when If-None-Match is present" <| fun _ ->
+      withFile (fun path ->
+        let response =
+          rawExchange cfg (Files.file path)
+            (get "/" [ "If-None-Match", "\"other\""; "If-Modified-Since", DateTimeOffset.UtcNow.AddDays(1.).ToString("R") ])
+        Expect.stringStarts response "HTTP/1.1 200 " "the non-matching tag decides")
+
+    testCase "an invalid If-Modified-Since is ignored" <| fun _ ->
+      withFile (fun path ->
+        let response = rawExchange cfg (Files.file path) (get "/" [ "If-Modified-Since", "yesterday" ])
+        Expect.stringStarts response "HTTP/1.1 200 " "served, not 400")
+
+    testCase "If-Range with the current date honours the range" <| fun _ ->
+      withFile (fun path ->
+        let response = rawExchange cfg (Files.file path) (get "/" [ "Range", "bytes=0-1"; "If-Range", lastModified path ])
+        Expect.stringStarts response "HTTP/1.1 206 " "partial content"
+        Expect.equal (body response) "01" "the range")
+
+    testCase "If-Range with another date or a weak tag sends the whole file" <| fun _ ->
+      withFile (fun path ->
+        for condition in [ DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero).ToString("R"); Files.fileEtag path ] do
+          let response = rawExchange cfg (Files.file path) (get "/" [ "Range", "bytes=0-1"; "If-Range", condition ])
+          Expect.stringStarts response "HTTP/1.1 200 " condition
+          Expect.equal (body response) "0123456789" "the whole file")
+
+    testCase "a junk HTTP version gets 400 when HTTP/2 is disabled" <| fun _ ->
+      let response = rawExchange { cfg with http2Enabled = false } (OK "x") "GET / JUNK\r\nHost: localhost\r\n\r\n"
+      Expect.stringStarts response "HTTP/1.1 400 " "400"
+
+    testCase "connections are no longer closed by age by default" <| fun _ ->
+      Expect.equal defaultConfig.maxConnectionAgeSeconds 0 "no age limit"
+
+    testCase "cookie parsing keeps one-character names and '=' in values" <| fun _ ->
+      let parsed = Cookie.parseCookies "a=1; bc=2" |> List.map (fun c -> c.name, c.value)
+      Expect.equal parsed [ "a", "1"; "bc", "2" ] "both cookies"
+      let set = Cookie.parseResultCookie "s=YWJj==; Path=/"
+      Expect.equal set.value "YWJj==" "base64 padding kept"
   ]

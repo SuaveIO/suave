@@ -1945,7 +1945,7 @@ module Http2 =
           do! Async.AwaitTask (streamConnection.flush().AsTask())
         with ex ->
           writerFailed <- true
-          eprintfn "[Http2] SocketTask response on stream %d failed: %s" streamId ex.Message
+          Globals.writeMessage (sprintf "[Http2] SocketTask response on stream %d failed: %s" streamId ex.Message)
       finally
         Globals.BufferPool.returnArray lineBuffer true
 
@@ -2173,7 +2173,7 @@ module Http2 =
           try
             do! x.dispatchStream streamId stream webPart
           with ex ->
-            eprintfn "[Http2] stream dispatch failed: %s" ex.Message
+            Globals.writeMessage (sprintf "[Http2] stream dispatch failed: %s" ex.Message)
         })
 
     /// Process a completed header block. If the stream is in Idle / Open
@@ -2519,10 +2519,10 @@ module Http2 =
               // future preface-related regressions are observable. The
               // "best effort" contract is preserved: we still return Ok
               // and let `SocketOp.abort` propagate.
-              eprintfn "[Http2] bestEffortGoAway: %A" e
+              if Globals.verbose then Globals.writeMessage (sprintf "[Http2] bestEffortGoAway: %A" e)
             return Ok ()
           with ex ->
-            eprintfn "[Http2] bestEffortGoAway threw: %s" ex.Message
+            if Globals.verbose then Globals.writeMessage (sprintf "[Http2] bestEffortGoAway threw: %s" ex.Message)
             return Ok ()
         })
 
@@ -2710,7 +2710,7 @@ module Http2 =
             try
               do! x.dispatchUpgradeRequest req webPart
             with ex ->
-              eprintfn "[Http2] upgrade-request dispatch failed: %s" ex.Message
+              Globals.writeMessage (sprintf "[Http2] upgrade-request dispatch failed: %s" ex.Message)
           })
         | None -> ()
         let! loop = Async.Catch (x.runReadLoop webPart)

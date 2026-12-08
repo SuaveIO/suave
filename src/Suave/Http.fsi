@@ -190,7 +190,8 @@ module Http =
     /// See docs on `clientHost`
     member clientHostTrustProxy : Host
 
-    /// path is equal to `UrlDecode(rawPath)`
+    /// `rawPath` with its percent-escapes decoded (`Uri.UnescapeDataString`);
+    /// a `+` stays a `+`
     member path : string
 
     /// Returns `Uri` object representing the url associated with this request

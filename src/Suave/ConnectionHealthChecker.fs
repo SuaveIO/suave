@@ -25,19 +25,20 @@ module ConnectionHealthChecker =
 
   /// Tracks connections currently in use (not in pool)
   type ActiveConnectionTracker<'T>() =
-    let activeConnections = ConcurrentDictionary<int, ActiveConnection<'T>>()
-    let lockObj = obj()
+    // Keyed on the connection object itself: identity hash codes are not
+    // unique, and a collision used to leave a connection untracked (so out of
+    // reach of the deadline sweeper) or untrack another one.
+    let activeConnections =
+      ConcurrentDictionary<obj, ActiveConnection<'T>>(ReferenceEqualityComparer.Instance)
     
     /// Register a connection as active (just popped from pool)
     member this.TrackConnection(connection: 'T) : unit =
-      let id = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(connection)
       let now = DateTime.UtcNow
-      activeConnections.TryAdd(id, { connection = connection; acquiredAt = now }) |> ignore
+      activeConnections.[box connection] <- { connection = connection; acquiredAt = now }
     
     /// Unregister a connection (returned to pool or closed)
     member this.UntrackConnection(connection: 'T) : unit =
-      let id = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(connection)
-      activeConnections.TryRemove(id) |> ignore
+      activeConnections.TryRemove(box connection) |> ignore
     
     /// Get all currently active connections
     member this.GetActiveConnections() : ActiveConnection<'T> list =
@@ -81,7 +82,8 @@ module ConnectionHealthChecker =
     enabled: bool
     /// Whether to log diagnostics
     verbose: bool
-    /// Maximum age for a connection to be active before considered stuck (seconds)
+    /// Maximum age, in seconds, of an active connection before it is closed,
+    /// whatever it is doing; 0 or less disables it
     maxConnectionAgeSeconds: int
   }
 
@@ -90,7 +92,7 @@ module ConnectionHealthChecker =
     checkIntervalMs = 30000  // 30 seconds
     enabled = true
     verbose = false
-    maxConnectionAgeSeconds = 300  // 5 minutes
+    maxConnectionAgeSeconds = 0  // disabled: idle connections are closed by their deadlines
   }
 
   /// Handle over a running background health checker. Disposing the handle
@@ -156,14 +158,14 @@ module ConnectionHealthChecker =
               Interlocked.Add(&connectionsChecked, int64 activeConns.Length) |> ignore
               
               if config.verbose then
-                Console.WriteLine($"[HealthChecker] Monitoring {activeConns.Length} active connections")
+                Globals.writeMessage($"[HealthChecker] Monitoring {activeConns.Length} active connections")
               
               // Check each active connection for health
               for activeConn in activeConns do
                 // Skip long-lived connections (WebSocket, SSE, etc.)
                 if isLongLived activeConn.connection then
                   if config.verbose then
-                    Console.WriteLine($"[HealthChecker] Skipping health check for long-lived connection (age {(DateTime.UtcNow - activeConn.acquiredAt).TotalSeconds:F1}s)")
+                    Globals.writeMessage($"[HealthChecker] Skipping health check for long-lived connection (age {(DateTime.UtcNow - activeConn.acquiredAt).TotalSeconds:F1}s)")
                 else
                   let health = 
                     match getSocket activeConn.connection with
@@ -171,40 +173,42 @@ module ConnectionHealthChecker =
                     | None -> Healthy
                   
                   let age = DateTime.UtcNow - activeConn.acquiredAt
-                  let isExpired = age.TotalSeconds > float config.maxConnectionAgeSeconds
+                  let isExpired =
+                    config.maxConnectionAgeSeconds > 0
+                    && age.TotalSeconds > float config.maxConnectionAgeSeconds
                   
                   match health with
                   | Unhealthy reason ->
                     if config.verbose then
-                      Console.WriteLine($"[HealthChecker] Unhealthy connection detected (age {age.TotalSeconds:F1}s): {reason}")
+                      Globals.writeMessage($"[HealthChecker] Unhealthy connection detected (age {age.TotalSeconds:F1}s): {reason}")
                     try
                       closeConnection activeConn.connection
                       tracker.UntrackConnection activeConn.connection
                       Interlocked.Increment(&connectionsForced) |> ignore
                     with ex ->
                       if config.verbose then
-                        Console.WriteLine($"[HealthChecker] Error closing unhealthy connection: {ex.Message}")
+                        Globals.writeMessage($"[HealthChecker] Error closing unhealthy connection: {ex.Message}")
                   
                   | Healthy when isExpired ->
                     if config.verbose then
-                      Console.WriteLine($"[HealthChecker] Connection exceeded max age ({age.TotalSeconds:F1}s > {config.maxConnectionAgeSeconds}s), forcing close")
+                      Globals.writeMessage($"[HealthChecker] Connection exceeded max age ({age.TotalSeconds:F1}s > {config.maxConnectionAgeSeconds}s), forcing close")
                     try
                       closeConnection activeConn.connection
                       tracker.UntrackConnection activeConn.connection
                       Interlocked.Increment(&connectionsForced) |> ignore
                     with ex ->
                       if config.verbose then
-                        Console.WriteLine($"[HealthChecker] Error closing aged connection: {ex.Message}")
+                        Globals.writeMessage($"[HealthChecker] Error closing aged connection: {ex.Message}")
                   
                   | Healthy -> ()
               
               if config.verbose && int64 activeConns.Length > 0L then
-                Console.WriteLine($"[HealthChecker] Checked {activeConns.Length} connections, forced close on {Interlocked.Read(&connectionsForced)} stuck ones")
+                Globals.writeMessage($"[HealthChecker] Checked {activeConns.Length} connections, forced close on {Interlocked.Read(&connectionsForced)} stuck ones")
             with
             | :? OperationCanceledException -> ()
             | ex -> 
               if config.verbose then
-                Console.WriteLine($"[HealthChecker] Error in health check loop: {ex.Message}")
+                Globals.writeMessage($"[HealthChecker] Error in health check loop: {ex.Message}")
         finally
           isRunning <- false
       }
