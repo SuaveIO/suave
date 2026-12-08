@@ -31,6 +31,19 @@ module Compression =
   let MIN_BYTES_TO_COMPRESS =       500 // 500 bytes
   let MAX_BYTES_TO_COMPRESS = 524288000 // 500 megabytes
 
+  /// Whether responses built in memory by web parts (`Bytes` content) are
+  /// compressed without opting in per response with `Writers.compress`. Off
+  /// by default: compressing a response that holds a secret (a CSRF token,
+  /// session data) next to text a client can choose lets an attacker who sees
+  /// the encrypted response sizes recover the secret (BREACH). Set it to true
+  /// to compress every such response, as Suave did before, when no response
+  /// mixes the two. Files served by `Files` are compressed by MIME type
+  /// whatever this says. Applies to every server in the process.
+  let mutable compressDynamicResponses = false
+
+  /// The `userState` key `Writers.compress` sets to opt a response in.
+  let OptInKey = "Suave.Compression.optIn"
+
   let loadEncoder s =
     match s with
     | "gzip"    -> Some (GZIP, Compression.gzipEncode)
@@ -123,12 +136,16 @@ module Compression =
   /// any), the body to send, and whether the response varies by
   /// Accept-Encoding, i.e. could be compressed for another client, so a cache
   /// must store it per Accept-Encoding (`Vary`). A body is compressed only
-  /// when its size is in range, its Content-Type is compressible, the
+  /// when the response opted in (`Writers.compress`, or
+  /// `compressDynamicResponses`), its size is in range, its Content-Type is compressible, the
   /// response has no Content-Encoding of its own, and the client accepts
   /// gzip or deflate.
   let internal negotiate (content : byte []) (ctx : HttpContext) : struct (Algorithm option * byte [] * bool) =
     let len = content.Length
-    if len <= MIN_BYTES_TO_COMPRESS || len >= MAX_BYTES_TO_COMPRESS then
+    let optedIn =
+      compressDynamicResponses
+      || (not (isNull ctx.userState) && ctx.userState.ContainsKey OptInKey)
+    if not optedIn || len <= MIN_BYTES_TO_COMPRESS || len >= MAX_BYTES_TO_COMPRESS then
       struct (None, content, false)
     else
       let header name =
