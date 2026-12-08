@@ -240,7 +240,23 @@ module WebSocket =
       let header = exctractHeader arr
       let! extendedLength = readExtendedLength header
 
-      assert(header.hasMask)
+      // RFC 6455 §5.1-5.5: a client frame MUST be masked, no extension is
+      // negotiated so the RSV bits MUST be clear, reserved opcodes MUST NOT be
+      // used, and a control frame MUST be final with at most 125 bytes. On any
+      // of these the connection is failed with 1002 before the payload is read.
+      let isControl = header.opcode = Close || header.opcode = Ping || header.opcode = Pong
+      let violation =
+        if not header.hasMask then Some "Client frames must be masked"
+        elif header.rsv1 ||| header.rsv2 ||| header.rsv3 <> 0uy then Some "Reserved bits must be clear"
+        elif header.opcode = Reserved then Some "Reserved opcode"
+        elif isControl && (not header.fin || extendedLength > 125UL) then Some "Invalid control frame"
+        else None
+      match violation with
+      | Some reason ->
+        do! sendFrame Close (closePayload CLOSE_PROTOCO_ERROR reason) true
+        return! SocketOp.abort (InputDataError(None, reason))
+      | None ->
+
       let! mask = readBytes connection 4
 
       // Refuse oversized frames before asking for (or allocating) a buffer.
@@ -251,11 +267,8 @@ module WebSocket =
       else
         let! frame = readBytesIntoByteSegment byteSegmentForLengthFunc connection (int extendedLength)
 
-        // Messages from the client MUST be masked
-        if header.hasMask
-        then
-          for i = 0 to (int extendedLength) - 1 do
-            frame.Span.[i] <- frame.Span.[i] ^^^ mask.[i % 4]
+        for i = 0 to (int extendedLength) - 1 do
+          frame.Span.[i] <- frame.Span.[i] ^^^ mask.[i % 4]
 
         return header.opcode, frame, header.fin
       }

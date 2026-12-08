@@ -402,6 +402,27 @@ let websocketTests cfg =
         Expect.equal (readToEnd stream) [||] "server should end the connection"
         Expect.equal limitBufferRequests.Value 1 "only the frame at the limit should get a buffer"
 
+      let protocolErrorTest name (frame : byte[]) =
+        let requests = ref 0
+        rawTest name cfg (echoApp requests) <| fun stream ->
+          stream.Write(frame, 0, frame.Length)
+          let opcode, payload = readServerFrame stream
+          Expect.equal opcode 0x88uy "server should send a final Close frame"
+          Expect.equal (closeCode payload) 1002 "close code should be 1002 (protocol error)"
+          Expect.equal (readToEnd stream) [||] "server should end the connection"
+          Expect.equal requests.Value 0 "no buffer should be requested for the frame"
+
+      protocolErrorTest "an unmasked client frame fails the connection with 1002"
+        (Array.append [| 0x82uy; 5uy |] (Encoding.ASCII.GetBytes "hello"))
+      protocolErrorTest "a frame with a reserved bit set fails the connection with 1002"
+        (let f = clientFrame 2uy [| 1uy |] in f.[0] <- f.[0] ||| 0x40uy; f)
+      protocolErrorTest "a frame with a reserved opcode fails the connection with 1002"
+        (clientFrame 3uy [| 1uy |])
+      protocolErrorTest "a fragmented ping fails the connection with 1002"
+        (let f = clientFrame 9uy [| 1uy |] in f.[0] <- f.[0] &&& 0x7Fuy; f)
+      protocolErrorTest "a control frame over 125 bytes fails the connection with 1002"
+        (clientFrame 9uy (Array.zeroCreate 126))
+
       let throwingApp (webSocket : WebSocket) =
         fun _ -> SocketOp.ofTask(task {
           let! _ = webSocket.readIntoByteSegment (fun _ -> failwith "boom from length function")

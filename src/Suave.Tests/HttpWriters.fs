@@ -363,3 +363,75 @@ let headers cfg =
           hdrs |> getRespHeaders "Server"))
         ctx
   ]
+
+[<Tests>]
+let responseHeadValidation cfg =
+  /// The whole response to a GET of `path`, read until the server closes.
+  let rawGet path =
+    let binding = SuaveConfig.firstBinding cfg
+    let ip = string binding.socketBinding.ip
+    use client = new TcpClient(ip, int binding.socketBinding.port)
+    client.ReceiveTimeout <- 5000
+    use stream = client.GetStream()
+    let request = ASCII.bytes (sprintf "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" path ip)
+    stream.Write(request, 0, request.Length)
+    use reader = new StreamReader(stream)
+    reader.ReadToEnd()
+
+  let get config app path =
+    let ctx = runWith config app
+    withContext (fun _ -> rawGet path) ctx
+
+  let refused name app =
+    testCase name <| fun _ ->
+      let response = get cfg app "/"
+      Expect.stringStarts response "HTTP/1.1 500 " "the response should be replaced by a 500"
+      Expect.isFalse (response.Contains "evil") "nothing of the invalid response may be written"
+
+  testList "response head validation" [
+    refused "a CR LF in a header value is refused"
+      (setHeader "X-Note" "a\r\nSet-Cookie: evil=1" >=> OK "evil body")
+    refused "a bare LF in a header value is refused"
+      (setHeader "X-Note" "a\nevil: 1" >=> OK "evil body")
+    refused "a header name that is not a token is refused"
+      (setHeader "X-Note: evil\r\nX" "1" >=> OK "evil body")
+    refused "a CR LF in the reason phrase is refused"
+      (OK "evil body" >=> fun ctx ->
+        async.Return (Some { ctx with response = { ctx.response with status = { code = 200; reason = "OK\r\nevil: 1" } } }))
+
+    testCase "the error handler answers for an invalid response" <| fun _ ->
+      let seen = ref ""
+      let handler (ex : exn) _ (ctx : HttpContext) =
+        seen.Value <- ex.Message
+        RequestErrors.BAD_REQUEST "handled" ctx
+      let response = get { cfg with errorHandler = handler } (setHeader "X-Note" "a\r\nevil: 1" >=> OK "evil body") "/"
+      Expect.stringStarts response "HTTP/1.1 400 " "the error handler's response should be sent"
+      Expect.stringContains seen.Value "X-Note" "the exception should name the header"
+
+    testCase "an invalid error handler response falls back to a bare 500" <| fun _ ->
+      let handler _ _ (ctx : HttpContext) = (setHeader "X-Also" "b\r\nevil: 2" >=> OK "evil handler") ctx
+      let response = get { cfg with errorHandler = handler } (setHeader "X-Note" "a\r\nevil: 1" >=> OK "evil body") "/"
+      Expect.stringStarts response "HTTP/1.1 500 " "a bare 500 should be sent"
+      Expect.isFalse (response.Contains "evil") "neither invalid response may be written"
+
+    testCase "redirect HTML-encodes the location in its body" <| fun _ ->
+      let response = get cfg (Redirection.redirect "/next?a=1&b=\"><script>x</script>") "/"
+      Expect.stringStarts response "HTTP/1.1 302 " "a redirect"
+      let body = response.Substring(response.IndexOf "\r\n\r\n")
+      Expect.isFalse (body.Contains "<script>") "the location must not become markup"
+      Expect.stringContains body "&quot;&gt;&lt;script&gt;" "the location should be HTML-encoded"
+
+    testCase "directory listings HTML-encode names and list hidden directories" <| fun _ ->
+      let root = Path.Combine(Path.GetTempPath(), "suave-dir-" + Guid.NewGuid().ToString("N"))
+      Directory.CreateDirectory(Path.Combine(root, ".hidden")) |> ignore
+      let hostile = if Path.DirectorySeparatorChar = '/' then "<img src=x onerror=alert(1)>.txt" else "a&b.txt"
+      File.WriteAllText(Path.Combine(root, hostile), "x")
+      try
+        let response = get cfg (Files.dir root) "/"
+        Expect.stringStarts response "HTTP/1.1 200 " "the listing should be served"
+        Expect.stringContains response ".hidden" "a hidden directory should be listed"
+        Expect.stringContains response (Net.WebUtility.HtmlEncode hostile) "the file name should be HTML-encoded"
+        Expect.isFalse (response.Contains "<img") "the file name must not become markup"
+      finally
+        Directory.Delete(root, true)
+  ]
