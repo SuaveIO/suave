@@ -78,6 +78,8 @@ type SecretboxEncryptionError =
 type SecretboxDecryptionError =
   | TruncatedMessage of string
   | AlteredOrCorruptMessage of string
+  /// Sealed data (see `seal`) whose expiry has passed.
+  | ExpiredMessage of string
 
 let private secretboxInit key iv =
   let aes = Aes.Create()
@@ -164,3 +166,89 @@ let secretboxOpen (key : byte []) (cipherText : byte []) =
 
 let secretboxOpenAsString keyText cipherText =
   secretboxOpen keyText cipherText |> Choice.map Encoding.UTF8.GetString
+
+// ---------------------------------------------------------------------------
+// Sealing: the format Suave's cookies use.
+//
+// Unlike `secretbox`, which uses the one key for AES and the HMAC, compresses
+// the plaintext and carries no expiry, `seal`:
+//   * derives an encryption key and a MAC key from the key with HKDF-SHA256,
+//     both bound to a purpose (Suave uses the cookie's name), so data sealed
+//     for one purpose does not open for another;
+//   * puts an expiry inside the authenticated data, checked by `unseal`, so a
+//     copied value stops working once it passes;
+//   * does not compress (compressing data an attacker partly controls before
+//     encrypting it leaks it through the length).
+//
+// Layout: version (1) | IV (16) | AES-256-CBC(expiry ms, 8 bytes big-endian,
+// 0 for none | message) | HMAC-SHA256 over everything before it (32).
+// ---------------------------------------------------------------------------
+
+/// The format version `seal` writes.
+[<Literal>]
+let private SealVersion = 2uy
+
+/// The encryption and MAC keys for `purpose`, derived from `key`.
+let private sealKeys (key : byte []) (purpose : string) =
+  let derive (label : string) =
+    HKDF.DeriveKey(HashAlgorithmName.SHA256, key, int KeyLength, null,
+                   Encoding.UTF8.GetBytes("Suave.Crypto.seal/" + label + "/" + purpose))
+  derive "enc", derive "mac"
+
+/// Encrypt and authenticate `msg` for `purpose` with `key` (KeyLength bytes),
+/// valid until `expires` (for ever with None). Open it with `unseal` and the
+/// same key and purpose.
+let seal (key : byte []) (purpose : string) (expires : DateTimeOffset option) (msg : byte []) =
+  if key.Length <> int KeyLength then
+    Choice2Of2 (InvalidKeyLength ("key should be " + (KeyLength.ToString()) + " bytes but was " + (key.Length.ToString()) + " bytes"))
+  else
+    let encKey, macKey = sealKeys key purpose
+    let plain = Array.zeroCreate<byte> (8 + msg.Length)
+    let expiry = match expires with Some e -> e.ToUnixTimeMilliseconds() | None -> 0L
+    Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(Span<byte>(plain, 0, 8), expiry)
+    Array.blit msg 0 plain 8 msg.Length
+    let iv = generateStdIV ()
+    use aes = Aes.Create()
+    aes.Key <- encKey
+    let cipher = aes.EncryptCbc(plain, iv, PaddingMode.PKCS7)
+    let macStart = 1 + iv.Length + cipher.Length
+    let out = Array.zeroCreate<byte> (macStart + int HMACLength)
+    out.[0] <- SealVersion
+    Array.blit iv 0 out 1 iv.Length
+    Array.blit cipher 0 out (1 + iv.Length) cipher.Length
+    let mac = HMACSHA256.HashData(macKey, ReadOnlySpan<byte>(out, 0, macStart))
+    Array.blit mac 0 out macStart mac.Length
+    Choice1Of2 out
+
+/// Open data sealed by `seal` with the same key and purpose: the message, or
+/// an error when the data is truncated, altered, sealed with another key or
+/// for another purpose, in another format (including `secretbox`'s), or
+/// expired at `now`.
+let unseal (key : byte []) (purpose : string) (now : DateTimeOffset) (sealed : byte []) =
+  let ivLength = int IVLength
+  let minLength = 1 + ivLength + 16 + int HMACLength // one cipher block at least
+  if sealed.Length < minLength then
+    Choice2Of2 (TruncatedMessage ("sealed data length was " + sealed.Length.ToString() + " but expected >= " + minLength.ToString()))
+  elif sealed.[0] <> SealVersion then
+    Choice2Of2 (AlteredOrCorruptMessage "unknown sealed data format")
+  else
+    let encKey, macKey = sealKeys key purpose
+    let macStart = sealed.Length - int HMACLength
+    let expected = HMACSHA256.HashData(macKey, ReadOnlySpan<byte>(sealed, 0, macStart))
+    if not (CryptographicOperations.FixedTimeEquals(ReadOnlySpan<byte>(expected), ReadOnlySpan<byte>(sealed, macStart, int HMACLength))) then
+      Choice2Of2 (AlteredOrCorruptMessage "calculated HMAC does not match expected/given")
+    else
+      let iv = Array.sub sealed 1 ivLength
+      use aes = Aes.Create()
+      aes.Key <- encKey
+      let plain =
+        try aes.DecryptCbc(ReadOnlySpan<byte>(sealed, 1 + ivLength, macStart - 1 - ivLength), ReadOnlySpan<byte>(iv), PaddingMode.PKCS7)
+        with :? CryptographicException -> null
+      if isNull plain || plain.Length < 8 then
+        Choice2Of2 (AlteredOrCorruptMessage "sealed data does not decrypt")
+      else
+        let expiry = Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(ReadOnlySpan<byte>(plain, 0, 8))
+        if expiry <> 0L && now.ToUnixTimeMilliseconds() >= expiry then
+          Choice2Of2 (ExpiredMessage ("sealed data expired at " + DateTimeOffset.FromUnixTimeMilliseconds(expiry).ToString("R")))
+        else
+          Choice1Of2 (Array.sub plain 8 (plain.Length - 8))

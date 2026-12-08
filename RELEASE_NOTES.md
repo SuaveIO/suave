@@ -1,4 +1,11 @@
 ## Unreleased
+* **Breaking change:** Suave's session and auth cookies use a new sealed format, and **every existing cookie stops working**: users are logged out once (`authenticateWithLogin` redirects them to the login page, `authenticated` issues a new session, `stateful` starts an empty state). The new format, `Crypto.seal`/`Crypto.unseal`:
+  * derives separate AES-256 and HMAC-SHA256 keys from the server key with HKDF, instead of using the server key for both;
+  * binds each value to its cookie's name, so the value of one cookie (`st`) is no longer accepted as another (`auth`);
+  * seals an expiry inside the value, checked on every read: the cookie's `MaxAge`, or for browser-session cookies `Cookie.sessionLifetime` (default 1 day). A copied or stolen value used to work for ever, even after the cookie had expired or the user had logged out; it now stops working at that expiry. Each request through `cookieState` (`authenticate`, `stateful`) seals the cookie again, so the expiry slides while the session is in use (`Cookie.refreshCookies` still re-sends the value as is);
+  * no longer compresses the data before encrypting it, which could leak data an attacker partly controls through the cookie's length.
+
+  Logging out still cannot revoke a copy made before it; keep `MaxAge` and `sessionLifetime` short, or keep server-side session state, when that matters. `Crypto.secretbox`/`secretboxOpen` are unchanged for code that uses them directly. `Crypto.SecretboxDecryptionError` has a new case, `ExpiredMessage`
 * Fix the HTTP/2 HPACK dynamic table: entries are evicted to keep the table within its size, on the decoding side too (RFC 7541 §4.4). The decoder never evicted and the encoder compared the size with the number of slots, so once a connection had carried enough headers the decoder's table no longer matched the client's and later requests decoded with the wrong headers. A dynamic table size update from the client is applied (it was ignored), and an entry larger than the table empties it
 * Fix HTTP/2 requests with a Huffman-coded header longer than 4 KiB (a large cookie) failing the whole connection with COMPRESSION_ERROR: Huffman strings were decoded into a fixed 4 KiB buffer
 * An HTTP/2 SETTINGS frame updates only the settings it carries (RFC 9113 §6.5.3); each frame used to reset the settings it did not list to their defaults
