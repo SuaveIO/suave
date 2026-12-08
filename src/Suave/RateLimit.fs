@@ -56,15 +56,77 @@ module RateLimit =
     | Sliding of SlidingWindowState
     | Bucket of TokenBucketState
 
+  /// The most keys one `rateLimit` WebPart tracks. Past it, expired entries
+  /// are dropped at once, and if that does not make room, new keys share one
+  /// overflow entry (so they are limited together) until it does. Bounds the
+  /// memory a client can make the limiter use by sending requests under many
+  /// keys. Defaults to 100,000.
+  let mutable maxTrackedKeys = 100_000
+
+  /// The key that new keys share while a limiter is full (see `maxTrackedKeys`).
+  let private overflowKey = "\u0000overflow"
+
   /// Rate limiter storage
-  type private RateLimiter(windowSize: TimeSpan) =
+  type private RateLimiter(config: RateLimitConfig) =
     let storage = ConcurrentDictionary<string, RateLimitState>()
-    
+    // When the last sweep forced by a full table ran (Environment.TickCount64).
+    let mutable lastFullSweep = 0L
+
+    /// How long an entry must be untouched before it is the same as a fresh
+    /// one: a window for the window strategies, and the time to refill the
+    /// whole bucket (at least a window) for the token bucket. Such an entry
+    /// can be dropped without changing any decision.
+    let expiry =
+      match config.strategy with
+      | TokenBucket refillRate when refillRate > 0.0 ->
+          let refill = TimeSpan.FromSeconds(float config.maxRequests / refillRate)
+          if refill > config.windowSize then refill else config.windowSize
+      | TokenBucket _ -> TimeSpan.MaxValue
+      | FixedWindow | SlidingWindow -> config.windowSize
+
     member _.Storage = storage
+
+    /// Drop the entries that have expired (see `expiry`); returns how many.
+    member this.Cleanup() =
+      let now = Globals.utcNow()
+      let keysToRemove = ResizeArray<string>()
+      for kvp in storage do
+        let lastUsed =
+          match kvp.Value with
+          | Fixed fs -> fs.WindowStart
+          | Sliding ss ->
+              let mutable newest = DateTimeOffset.MinValue
+              for t in ss.Timestamps do
+                if t > newest then newest <- t
+              newest
+          | Bucket bs -> bs.LastRefill
+        if expiry <> TimeSpan.MaxValue && now - lastUsed > expiry then
+          keysToRemove.Add(kvp.Key)
+      for key in keysToRemove do
+        storage.TryRemove(key) |> ignore
+      keysToRemove.Count
+
+    /// The state for `key`, created by `create` when there is none and the
+    /// limiter has room for it (otherwise the shared overflow entry).
+    member private this.GetState(key: string, create: string -> RateLimitState) =
+      match storage.TryGetValue key with
+      | true, state -> state
+      | _ ->
+          let key =
+            if storage.Count < maxTrackedKeys then key
+            else
+              // At most one sweep a second while full, so a flood of new
+              // keys cannot make every request scan the whole table.
+              let now = Environment.TickCount64
+              let last = Interlocked.Read(&lastFullSweep)
+              if now - last >= 1000L && Interlocked.CompareExchange(&lastFullSweep, now, last) = last then
+                this.Cleanup() |> ignore
+              if storage.Count < maxTrackedKeys then key else overflowKey
+          storage.GetOrAdd(key, create)
 
     member this.CheckFixedWindow(key: string, now: DateTimeOffset, config: RateLimitConfig) =
       let state =
-        storage.GetOrAdd(key, fun _ -> 
+        this.GetState(key, fun _ ->
           Fixed { Count = 0; WindowStart = now; Lock = obj() })
 
       match state with
@@ -86,7 +148,7 @@ module RateLimit =
 
     member this.CheckSlidingWindow(key: string, now: DateTimeOffset, config: RateLimitConfig) =
       let state =
-        storage.GetOrAdd(key, fun _ -> 
+        this.GetState(key, fun _ ->
           Sliding { Timestamps = ConcurrentQueue<DateTimeOffset>(); Lock = obj() })
 
       match state with
@@ -110,7 +172,7 @@ module RateLimit =
 
     member this.CheckTokenBucket(key: string, now: DateTimeOffset, config: RateLimitConfig, refillRate: float) =
       let state =
-        storage.GetOrAdd(key, fun _ -> 
+        this.GetState(key, fun _ ->
           Bucket { Tokens = float config.maxRequests; LastRefill = now; Lock = obj() })
 
       match state with
@@ -134,30 +196,6 @@ module RateLimit =
           )
       | _ -> false
 
-    member this.Cleanup(maxAge: TimeSpan) =
-      // Never drop state that is still inside its window
-      let maxAge = if windowSize > maxAge then windowSize else maxAge
-      let now = Globals.utcNow()
-      let keysToRemove = ResizeArray<string>()
-      
-      for kvp in storage do
-        let shouldRemove =
-          match kvp.Value with
-          | Fixed fs -> now - fs.WindowStart > maxAge
-          | Sliding ss ->
-              let mutable oldTimestamp = DateTimeOffset.MinValue
-              ss.Timestamps.TryPeek(&oldTimestamp) |> ignore
-              now - oldTimestamp > maxAge
-          | Bucket bs -> now - bs.LastRefill > maxAge
-        
-        if shouldRemove then
-          keysToRemove.Add(kvp.Key)
-      
-      for key in keysToRemove do
-        storage.TryRemove(key) |> ignore
-      
-      keysToRemove.Count
-
   /// Every limiter created by `rateLimit`, held weakly so that the cleanup
   /// timer can visit them without keeping discarded limiters alive
   let private limiters = ResizeArray<WeakReference<RateLimiter>>()
@@ -167,15 +205,16 @@ module RateLimit =
   let private cleanupTimer = ref None
   let private timerLock = obj()
 
-  let private cleanupAll (maxAge: TimeSpan) =
+  let private cleanupAll () =
     let live =
       lock limitersLock (fun () ->
         limiters.RemoveAll(fun wr -> match wr.TryGetTarget() with | true, _ -> false | _ -> true) |> ignore
         limiters |> Seq.choose (fun wr -> match wr.TryGetTarget() with | true, l -> Some l | _ -> None) |> List.ofSeq)
     for limiter in live do
-      limiter.Cleanup(maxAge) |> ignore
+      try limiter.Cleanup() |> ignore with _ -> ()
 
-  /// Start cleanup timer lazily on first use
+  /// Start cleanup timer lazily on first use. Each sweep drops the entries
+  /// that have expired, so a limiter holds about one window's worth of keys.
   let private ensureCleanupTimer() =
     match cleanupTimer.Value with
     | Some _ -> () // Already started
@@ -184,10 +223,9 @@ module RateLimit =
           match cleanupTimer.Value with
           | Some _ -> () // Another thread started it
           | None ->
-              let interval = TimeSpan.FromMinutes(5.0)
-              let maxAge = TimeSpan.FromHours(1.0)
+              let interval = TimeSpan.FromMinutes(1.0)
               let timer = new System.Threading.Timer(
-                (fun _ -> cleanupAll maxAge),
+                (fun _ -> cleanupAll ()),
                 null,
                 interval,
                 interval)
@@ -200,14 +238,28 @@ module RateLimit =
   let private normalizeIp (ip: IPAddress) =
     if ip.IsIPv4MappedToIPv6 then ip.MapToIPv4() else ip
 
+  /// The rate-limit key for a client address: an IPv4 address as is, an IPv6
+  /// address by its /64 prefix (`2001:db8:1:2::/64`), the block one subscriber
+  /// is usually given; keyed per address, such a client could use a fresh
+  /// address, and so a fresh limit, for every request.
+  let addressKey (ip: IPAddress) =
+    let ip = normalizeIp ip
+    if ip.AddressFamily = Sockets.AddressFamily.InterNetworkV6 then
+      let bytes = ip.GetAddressBytes()
+      for i in 8 .. 15 do bytes.[i] <- 0uy
+      IPAddress(bytes).ToString() + "/64"
+    else
+      ip.ToString()
+
   /// Default key extractor - uses the address of the connection's remote end.
   ///
   /// X-Forwarded-For and X-Real-IP are ignored: a client can set them to any
   /// value, so trusting them by default lets it pick a fresh key per request
   /// and never be limited. Behind a reverse proxy every request then comes from
   /// the proxy's address; use `trustedProxyKeyExtractor` in that case.
+  /// IPv6 clients are keyed by their /64 prefix (see `addressKey`).
   let defaultKeyExtractor (ctx: HttpContext) : string =
-    (normalizeIp (ctx.clientIp false [])).ToString()
+    addressKey (ctx.clientIp false [])
 
   /// Key extractor for servers behind reverse proxies. When the connection
   /// comes from one of `trustedProxies`, the client address is taken from
@@ -218,14 +270,25 @@ module RateLimit =
   /// sent directly by clients have no effect.
   let trustedProxyKeyExtractor (trustedProxies: IPAddress list) : HttpContext -> string =
     let trusted = HashSet<IPAddress>(trustedProxies |> Seq.map normalizeIp)
+    /// An address as proxies write it: `1.2.3.4`, `1.2.3.4:5678`, `::1`,
+    /// `[::1]` or `[::1]:5678`, optionally quoted.
     let tryParse (value: string) =
-      match IPAddress.TryParse(value.Trim()) with
+      let v = value.Trim().Trim('"')
+      let v =
+        if v.StartsWith "[" then
+          match v.IndexOf ']' with
+          | -1 -> v
+          | close -> v.Substring(1, close - 1)
+        elif v.IndexOf ':' >= 0 && v.IndexOf ':' = v.LastIndexOf ':' then
+          v.Substring(0, v.IndexOf ':') // IPv4 with a port
+        else v
+      match IPAddress.TryParse v with
       | true, ip -> Some (normalizeIp ip)
       | false, _ -> None
     fun (ctx: HttpContext) ->
       let remote = normalizeIp (ctx.clientIp false [])
       if not (trusted.Contains remote) then
-        remote.ToString()
+        addressKey remote
       else
         let forwarded =
           match Headers.getAll ctx.request.headers "x-forwarded-for" with
@@ -235,24 +298,28 @@ module RateLimit =
               |> List.collect (fun (v: string) -> v.Split(',') |> List.ofArray)
               |> List.map tryParse
           | Choice2Of2 _ -> []
-        let fromForwarded =
-          forwarded
-          |> List.rev
-          |> List.tryPick (function
-            | Some (ip: IPAddress) when not (trusted.Contains ip) -> Some ip
-            | _ -> None)
-        match fromForwarded with
-        | Some ip -> ip.ToString()
+        // Walk from the right past the trusted proxies. The first other
+        // entry is the client. An entry that cannot be parsed stops the walk:
+        // skipping it would let an address the client wrote further left
+        // become the key.
+        let rec fromRight entries =
+          match entries with
+          | Some (ip: IPAddress) :: rest when trusted.Contains ip -> fromRight rest
+          | Some ip :: _ -> Some ip
+          | None :: _ -> None
+          | [] -> None
+        match fromRight (List.rev forwarded) with
+        | Some ip -> addressKey ip
         | None when not (List.isEmpty forwarded) ->
-            // Every entry was a trusted proxy (or unparseable)
-            remote.ToString()
+            // Every entry was a trusted proxy, or one could not be parsed
+            addressKey remote
         | None ->
             match ctx.request.header "x-real-ip" with
             | Choice1Of2 value ->
                 match tryParse value with
-                | Some ip -> ip.ToString()
-                | None -> remote.ToString()
-            | Choice2Of2 _ -> remote.ToString()
+                | Some ip -> addressKey ip
+                | None -> addressKey remote
+            | Choice2Of2 _ -> addressKey remote
 
   /// Key extractor based on user identity
   let userKeyExtractor (ctx: HttpContext) : string =
@@ -302,7 +369,7 @@ module RateLimit =
   /// counters, so two `rateLimit` WebParts never share a limit even when their
   /// keys are equal.
   let rateLimit (config: RateLimitConfig) (protectedPart: WebPart) : WebPart =
-    let limiter = RateLimiter(config.windowSize)
+    let limiter = RateLimiter(config)
     registerLimiter limiter
     fun (ctx: HttpContext) ->
       async {

@@ -426,3 +426,45 @@ let keyExtractors cfg =
         Expect.equal (statusWithHeaders "/" [ "X-Forwarded-For", "203.0.113.1" ] ctx) HttpStatusCode.OK "first allowed"
         Expect.equal (statusWithHeaders "/" [ "X-Forwarded-For", "203.0.113.2" ] ctx) HttpStatusCode.TooManyRequests "header ignored, keyed by connection"
   ]
+
+[<Tests>]
+let rateLimitBounds cfg =
+  let runWithConfig = runWith cfg
+  let loopbacks = [ IPAddress.Loopback; IPAddress.IPv6Loopback ]
+
+  testSequenced <| testList "rate limiter keys and memory" [
+    testCase "IPv6 clients are keyed by their /64" <| fun _ ->
+      Expect.equal (addressKey (IPAddress.Parse "2001:db8:1:2:aaaa::1")) "2001:db8:1:2::/64" "prefix"
+      Expect.equal (addressKey (IPAddress.Parse "2001:db8:1:2:bbbb::9")) "2001:db8:1:2::/64" "same /64, same key"
+      Expect.equal (addressKey (IPAddress.Parse "203.0.113.7")) "203.0.113.7" "IPv4 as is"
+      Expect.equal (addressKey (IPAddress.Parse "::ffff:203.0.113.7")) "203.0.113.7" "mapped IPv4 as IPv4"
+
+    testCase "a forwarded address with a port is the client, not skipped" <| fun _ ->
+      let app = rateLimit (perMinute 1 |> withKeyExtractor (trustedProxyKeyExtractor loopbacks)) (OK "success")
+      let ctx = runWithConfig app
+      interaction ctx <| fun _ ->
+        Expect.equal (statusWithHeaders "/" [ "X-Forwarded-For", "198.51.100.1, 203.0.113.9:5678" ] ctx) HttpStatusCode.OK "first allowed"
+        Expect.equal (statusWithHeaders "/" [ "X-Forwarded-For", "198.51.100.2, 203.0.113.9:5678" ] ctx) HttpStatusCode.TooManyRequests "keyed by 203.0.113.9"
+
+    testCase "an unparseable forwarded entry falls back to the proxy, not to the client's entries" <| fun _ ->
+      let app = rateLimit (perMinute 1 |> withKeyExtractor (trustedProxyKeyExtractor loopbacks)) (OK "success")
+      let ctx = runWithConfig app
+      interaction ctx <| fun _ ->
+        Expect.equal (statusWithHeaders "/" [ "X-Forwarded-For", "198.51.100.1, unknown" ] ctx) HttpStatusCode.OK "first allowed"
+        Expect.equal (statusWithHeaders "/" [ "X-Forwarded-For", "198.51.100.2, unknown" ] ctx) HttpStatusCode.TooManyRequests "keyed by the connection"
+
+    testCase "past maxTrackedKeys new keys share one limit" <| fun _ ->
+      let saved = maxTrackedKeys
+      maxTrackedKeys <- 3
+      try
+        let app = rateLimit (perMinute 1 |> withKeyExtractor (headerKeyExtractor "x-key")) (OK "success")
+        let ctx = runWithConfig app
+        interaction ctx <| fun _ ->
+          for key in [ "a"; "b"; "c" ] do
+            Expect.equal (statusWithHeaders "/" [ "x-key", key ] ctx) HttpStatusCode.OK (key + " tracked")
+          Expect.equal (statusWithHeaders "/" [ "x-key", "d" ] ctx) HttpStatusCode.OK "d takes the overflow entry"
+          Expect.equal (statusWithHeaders "/" [ "x-key", "e" ] ctx) HttpStatusCode.TooManyRequests "e shares it, and is limited"
+          Expect.equal (statusWithHeaders "/" [ "x-key", "a" ] ctx) HttpStatusCode.TooManyRequests "a keeps its own entry"
+      finally
+        maxTrackedKeys <- saved
+  ]

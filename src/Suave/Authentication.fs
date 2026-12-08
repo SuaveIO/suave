@@ -110,12 +110,17 @@ let authenticate relativeExpiry secure
 
     cookieState state missingCookie decryptionFailure fSuccess)
 
+/// Requires a valid auth cookie, redirecting to `loginPage` otherwise. A
+/// cookie that cannot be read (corrupt, or sealed with another server key) is
+/// cleared and also redirects to the login page. The refreshed cookie is
+/// Secure when the request arrived over HTTPS; behind a TLS-terminating
+/// proxy, use `authenticate` with `secure = true`.
 let authenticateWithLogin relativeExpiry loginPage fSuccess : WebPart =
-  let decryptionFailure  = (fun s -> s.ToString()) >> RequestErrors.BAD_REQUEST >> Choice2Of2
-  authenticate relativeExpiry false
-               (fun () -> Choice2Of2(Redirection.FOUND loginPage))
-               decryptionFailure
-               fSuccess
+  context (fun ctx ->
+    authenticate relativeExpiry ctx.request.binding.scheme.secure
+                 (fun () -> Choice2Of2(Redirection.FOUND loginPage))
+                 (fun _ -> Choice2Of2(Redirection.FOUND loginPage))
+                 fSuccess)
 
 let authenticated relativeExpiry secure : WebPart =
   context (fun ctx ->
@@ -135,8 +140,12 @@ let deauthenticateWithLogin loginPage : WebPart =
 
 module HttpContext =
 
+  /// The session id of an authenticated request; None without one, or when
+  /// the cookie's data is not an auth session (e.g. another cookie's value).
   let sessionId ctx =
     match ctx.userState.TryGetValue StateStoreType with
-    | true, x ->
-      Some (x :?> byte[] |> Encoding.UTF8.GetString |> parseData)
+    | true, (:? (byte[]) as x) ->
+      match (x |> Encoding.UTF8.GetString).Split '\n' with
+      | [| sessionId; _; _ |] -> Some sessionId
+      | _ -> None
     | _,_ -> None

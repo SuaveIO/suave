@@ -172,21 +172,20 @@ module Cookie =
   /// to cookie. If it exists, it is decrypted with the `cryptoKey`.
   let readCookies key cookieName (cookies : Map<string, HttpCookie>) =
     let _, dec = Bytes.cookieEncoding
-    let found =
-      cookies
-      |> Map.tryFind cookieName
-      |> Choice.ofOption (NoCookieFound cookieName)
-      |> Choice.map (fun c -> c, c.value |> dec)
-
-    match found with
-    | Choice1Of2 (cookie, cipherData) ->
-      cipherData
-      |> Crypto.secretboxOpen key
-      |> Choice.mapSnd DecryptionError
-      |> Choice.map (fun plainText -> cookie, plainText)
-
-    | Choice2Of2 x ->
-      Choice2Of2 x
+    match Map.tryFind cookieName cookies with
+    | None -> Choice2Of2 (NoCookieFound cookieName)
+    | Some cookie ->
+      // A value that is not valid cookie encoding is a corrupt cookie, like
+      // one that fails to decrypt: it used to throw, answering 500 to every
+      // request that carried it.
+      match (try Some (dec cookie.value) with _ -> None) with
+      | None ->
+        Choice2Of2 (DecryptionError (Crypto.AlteredOrCorruptMessage "the cookie value is not valid cookie encoding"))
+      | Some cipherData ->
+        cipherData
+        |> Crypto.secretboxOpen key
+        |> Choice.mapSnd DecryptionError
+        |> Choice.map (fun plainText -> cookie, plainText)
 
   let refreshCookies expiry cookie : WebPart =
     slidingExpiry expiry cookie ||> setPair

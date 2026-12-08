@@ -23,6 +23,7 @@ module ByteConstants =
   let EOL    =  ReadOnlyMemory<byte>(ASCII.bytes "\r\n")
   let EOLEOL =  ReadOnlyMemory<byte>(ASCII.bytes "\r\n\r\n")
   let connectionCloseBytes = ReadOnlyMemory<byte>(ASCII.bytes "Connection: close\r\n")
+  let varyAcceptEncodingBytes = ReadOnlyMemory<byte>(ASCII.bytes "Vary: Accept-Encoding\r\n")
 
   /// Format an integer to ASCII bytes without allocating a string
   /// Uses Span<T> for zero-allocation number formatting
@@ -538,7 +539,11 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
       // Compression decision is fully synchronous; no Task allocation, no
       // accept-encoding parsing on the hot path when the body is too small or
       // the client did not negotiate an encoding.
-      let (encoding, content : byte []) = Compression.transformSync b context
+      let struct (encoding, content : byte [], vary) = Compression.negotiate b context
+      // The response could be compressed for another client: caches must key
+      // it on Accept-Encoding.
+      if vary then
+        do! this.appendOrFlush ByteConstants.varyAcceptEncodingBytes
       match encoding with
       | Some n ->
         // Write Content-Encoding header without string concatenation
