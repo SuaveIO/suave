@@ -888,6 +888,31 @@ module Http2 =
   /// it leaves no path for an unbounded attacker accumulation.
   let defaultMaxHeaderBlockReassemblyBytes : int32 = defaultMaxHeaderListSize
 
+  /// The most streams a client may have open on one HTTP/2 connection,
+  /// advertised as SETTINGS_MAX_CONCURRENT_STREAMS. A stream the client has
+  /// reset still counts while its handler runs, so opening and immediately
+  /// resetting streams (the "rapid reset" attack, CVE-2023-44487) cannot run
+  /// more handlers at once than this. A stream beyond it is refused with
+  /// RST_STREAM(REFUSED_STREAM). Applies to every server in the process; set
+  /// it before starting the server. Defaults to 100.
+  let mutable maxConcurrentStreams = 100
+
+  /// How many streams a client may reset, or have refused, on one connection
+  /// within `abuseWindow` before the connection is closed with
+  /// GOAWAY(ENHANCE_YOUR_CALM). Defaults to 200.
+  let mutable maxStreamResetsPerWindow = 200
+
+  /// How many frames that cost the server work without moving any request
+  /// forward (PING, non-ACK SETTINGS, PRIORITY, frames of unknown type, and
+  /// empty DATA or CONTINUATION frames that do not end anything) a client may
+  /// send on one connection within `abuseWindow` before the connection is
+  /// closed with GOAWAY(ENHANCE_YOUR_CALM). Defaults to 1000.
+  let mutable maxNoProgressFramesPerWindow = 1000
+
+  /// The period over which `maxStreamResetsPerWindow` and
+  /// `maxNoProgressFramesPerWindow` are counted. Defaults to 10 seconds.
+  let mutable abuseWindow = TimeSpan.FromSeconds 10.
+
 
   /// A mutable flow-control window. `available` is the number of DATA octets
   /// the holder may still send (for an outbound window) or receive (for an
@@ -1417,6 +1442,10 @@ module Http2 =
     /// True once the request has been dispatched to the webpart so we
     /// don't double-dispatch on a trailing HEADERS block.
     mutable dispatched      : bool
+    /// True while the request's handler runs and writes its response. The
+    /// stream is kept in the stream table (and counts against
+    /// `maxConcurrentStreams`) until it is closed and this is false.
+    mutable handlerRunning  : bool
   }
 
   let newStreamData (peerInitialWindow: int32) (localInitialWindow: int32) =
@@ -1428,7 +1457,8 @@ module Http2 =
       requestHeaders   = []
       trailers         = []
       endStreamReceived = false
-      dispatched       = false }
+      dispatched       = false
+      handlerRunning   = false }
 
   /// Translate a list of decoded HPACK headers into the shape expected by
   /// `HttpRequest`: split the pseudo-headers (`:method`, `:path`,
@@ -1450,7 +1480,11 @@ module Http2 =
     let regular = ResizeArray<string * string>()
     for (name, value) in headers do
       if err.IsNone then
-        if name.Length > 0 && name.[0] = ':' then
+        // RFC 9113 §8.2.1: a field value containing CR, LF or NUL makes the
+        // request malformed; passed on, it could split an HTTP/1.1 message.
+        if not (ByteConstants.isValidFieldValue value) then
+          err <- Some ProtocolError
+        elif name.Length > 0 && name.[0] = ':' then
           if seenRegular then
             // RFC 7540 §8.1.2.1: pseudo-header fields MUST appear before
             // regular header fields.
@@ -1530,8 +1564,13 @@ module Http2 =
     // cap their header blocks, and so the in-tree HPACK decoder has an
     // explicit budget to enforce (defence against the HPACK bomb attack).
     let mutable localSettings =
-      { defaultSetting with maxHeaderBlockSize = Some defaultMaxHeaderListSize }
-    let streams = new Dictionary<int32, StreamData>()
+      { defaultSetting with
+          maxHeaderBlockSize = Some defaultMaxHeaderListSize
+          maxConcurrentStreams = Some (max 1 maxConcurrentStreams) }
+    // Read by response writers on other threads while the read loop adds and
+    // removes streams, so it must be thread-safe. Closed streams are removed
+    // once their handler has finished (see `tryPrune`).
+    let streams = new ConcurrentDictionary<int32, StreamData>()
     let mutable pendingReassembly : HeaderBlockReassembly option = None
     let connectionInboundWindow = newFlowControlWindow defaultSetting.initialWindowSize
     let connectionOutboundWindow = newFlowControlWindow defaultSetting.initialWindowSize
@@ -1543,6 +1582,69 @@ module Http2 =
     let writeMutex = new System.Threading.SemaphoreSlim(1, 1)
     let mutable highestClientStreamId = 0
     let mutable receivedGoAway = false
+    // Set once the connection has ended (see `finish`). Checked under
+    // `writeMutex` before every frame write, so a handler that is still
+    // running when the connection is recycled cannot write to the socket of
+    // the connection's next client.
+    let mutable finished = false
+
+    // Abuse accounting for the read loop (only touched from it): stream
+    // resets and frames that make no progress, counted per `abuseWindow`.
+    let mutable abuseWindowStart = Environment.TickCount64
+    let mutable resetCount = 0
+    let mutable noProgressCount = 0
+    /// Count one reset (`isReset`) or no-progress frame; true once the
+    /// connection has gone over its budget for the current window.
+    let chargeAbuse (isReset: bool) =
+      let now = Environment.TickCount64
+      if now - abuseWindowStart >= int64 abuseWindow.TotalMilliseconds then
+        abuseWindowStart <- now
+        resetCount <- 0
+        noProgressCount <- 0
+      if isReset then
+        resetCount <- resetCount + 1
+        resetCount > maxStreamResetsPerWindow
+      else
+        noProgressCount <- noProgressCount + 1
+        noProgressCount > maxNoProgressFramesPerWindow
+
+    // The ids of the most recently pruned streams, so a HEADERS frame on one
+    // of them is still answered as a frame on a closed stream (STREAM_CLOSED,
+    // RFC 9113 §5.1) rather than as an unexpected id (PROTOCOL_ERROR).
+    let recentlyClosed = HashSet<int32>()
+    let recentlyClosedOrder = Queue<int32>()
+    let rememberClosed (streamId: int32) =
+      lock recentlyClosed (fun () ->
+        if recentlyClosed.Add streamId then
+          recentlyClosedOrder.Enqueue streamId
+          if recentlyClosedOrder.Count > 1024 then
+            recentlyClosed.Remove(recentlyClosedOrder.Dequeue()) |> ignore)
+    let wasClosed (streamId: int32) =
+      lock recentlyClosed (fun () -> recentlyClosed.Contains streamId)
+
+    /// Remove a stream from the table once it is closed and its handler has
+    /// finished. Its id stays used (`highestClientStreamId`), so frames that
+    /// arrive for it later are treated as frames for a closed stream.
+    let tryPrune (streamId: int32) (s: StreamData) =
+      lock s (fun () ->
+        if s.state = Closed && not s.handlerRunning then
+          match streams.TryRemove streamId with
+          | true, _ -> rememberClosed streamId
+          | _ -> ())
+
+    /// Change a stream's state under its lock; response writers and the read
+    /// loop both move streams along.
+    let setState (s: StreamData) (state: StreamState) =
+      lock s (fun () -> s.state <- state)
+
+    /// Apply `event` to a stream's state under its lock.
+    let transition (s: StreamData) (event: StreamEvent) =
+      lock s (fun () ->
+        match transitionStream s.state event with
+        | Ok newState ->
+          s.state <- newState
+          Ok newState
+        | Result.Error e -> Result.Error e)
 
     // Outbound flow-control waiter (RFC 7540 §6.9). The writer in
     // `writeResponseOnStream` blocks on this TCS whenever either the
@@ -1572,7 +1674,9 @@ module Http2 =
           if streamId = 0 || streamId % 2 = 0 then
             Result.Error ProtocolError
           elif streamId <= highestClientStreamId then
-            Result.Error ProtocolError
+            // A stream that was opened and has since been pruned is closed.
+            if wasClosed streamId then Result.Error StreamClosed
+            else Result.Error ProtocolError
           else
             highestClientStreamId <- streamId
             let s = newStreamData peerSettings.initialWindowSize localSettings.initialWindowSize
@@ -1596,6 +1700,19 @@ module Http2 =
     member x.readRaw() : SocketOp<FrameHeader * byte[]> =
       readRawFrame facade
 
+    /// Like `readRaw`, but a frame longer than our SETTINGS_MAX_FRAME_SIZE is
+    /// returned with a null payload without reading it: its declared length
+    /// (up to 16 MiB) is never allocated.
+    member private x.readRawBounded() : SocketOp<FrameHeader * byte[]> =
+      socket {
+        let! header = readFrameHeader facade
+        if header.length > int localSettings.maxFrameSize then
+          return header, null
+        else
+          let! payload = readBytes facade (int header.length)
+          return header, payload
+      }
+
     member x.write(encInfo,p:FramePayload) : SocketOp<unit> =
       writeFrame encInfo p facade.Connection.transport
 
@@ -1605,7 +1722,9 @@ module Http2 =
     member private x.writeFrameSerialized(encInfo: EncodeInfo, payload: FramePayload) = async {
       do! Async.AwaitTask (writeMutex.WaitAsync())
       try
-        let! _ = Async.AwaitTask ((x.write (encInfo, payload)).AsTask())
+        if not finished then
+          let! _ = Async.AwaitTask ((x.write (encInfo, payload)).AsTask())
+          ()
         return ()
       finally
         writeMutex.Release() |> ignore
@@ -1619,6 +1738,7 @@ module Http2 =
                                             (endStream: bool) = async {
       do! Async.AwaitTask (writeMutex.WaitAsync())
       try
+        if finished then () else
         let block = encodeHpackHeaderBlock x.encodeDynamicTable headers
         let flags =
           let f = setEndHeader 0uy
@@ -1887,10 +2007,7 @@ module Http2 =
 
       // Bookkeeping: mark our send-side as closed for this stream.
       match streams.TryGetValue streamId with
-      | true, s ->
-        match transitionStream s.state (SendHeaders true) with
-        | Ok newState -> s.state <- newState
-        | _ -> ()
+      | true, s -> transition s (SendHeaders true) |> ignore
       | _ -> ()
     }
 
@@ -1917,16 +2034,71 @@ module Http2 =
               RstStream errorCode)
       with _ -> ()
       match streams.TryGetValue streamId with
-      | true, s -> s.state <- Closed
+      | true, s ->
+        setState s Closed
+        tryPrune streamId s
       | _ -> ()
       signalWindowUpdate ()
+    }
+
+    /// Answer a request whose body is larger than `maxContentLength` with 413
+    /// and reset the stream (NO_ERROR: the response is complete, the client
+    /// should stop sending, RFC 9113 §8.1). The request is never dispatched.
+    member private x.refuseOversizedBody (streamId: int32) (stream: StreamData) = async {
+      stream.dispatched <- true
+      stream.bodyBuffer.SetLength 0L
+      if x.streamWritable streamId then
+        do! x.writeHeadersSerialized streamId [ ":status", "413" ] true
+      do! x.resetStream streamId NoError
+    }
+
+    /// End the connection's use of the transport: no frame is written after
+    /// this returns. Waits for a write in progress, shutting the transport
+    /// down if it is stuck behind a client that does not read.
+    member private x.finish () = async {
+      alive := false
+      closeEvent.Set() |> ignore
+      signalWindowUpdate ()
+      let! acquired = Async.AwaitTask (writeMutex.WaitAsync(TimeSpan.FromSeconds 5.))
+      if not acquired then
+        try facade.shutdown() with _ -> ()
+        do! Async.AwaitTask (writeMutex.WaitAsync())
+      finished <- true
+      writeMutex.Release() |> ignore
     }
 
     /// Build an HttpRequest from a completed stream's decoded headers + body,
     /// run the webpart, and write the response back on the same stream.
     member private x.dispatchStream (streamId: int32) (stream: StreamData) (webPart: WebPart) = async {
-      if stream.dispatched then return () else
-      stream.dispatched <- true
+      try
+        do! x.runStream streamId stream webPart
+      finally
+        lock stream (fun () -> stream.handlerRunning <- false)
+        tryPrune streamId stream
+    }
+
+    /// A response whose head could not be written safely (see
+    /// `HttpOutput.invalidHeadField`) is replaced by the error handler's
+    /// answer, or by a bare 500 when that answer is invalid too.
+    member private x.checkedResponse (ctx: HttpContext) = async {
+      match HttpOutput.invalidHeadField ctx.response with
+      | null -> return ctx.response
+      | field ->
+        let ex = ArgumentException(sprintf "The response %s contains a character not allowed in an HTTP header" field)
+        let! handled =
+          async {
+            try return! facade.Runtime.errorHandler ex "invalid response header" { ctx with response = HttpResult.empty }
+            with _ -> return None
+          }
+        match handled with
+        | Some h when isNull (HttpOutput.invalidHeadField h.response) -> return h.response
+        | _ ->
+          return { HttpResult.empty with
+                     status = HTTP_500.status
+                     content = Bytes (Globals.UTF8.GetBytes HTTP_500.message) }
+    }
+
+    member private x.runStream (streamId: int32) (stream: StreamData) (webPart: WebPart) = async {
       // RFC 7540 §8.1.2.6: if `content-length` is advertised, the sum of the
       // DATA frame payload lengths MUST equal that value. Otherwise the
       // request is malformed → stream-level PROTOCOL_ERROR.
@@ -1979,7 +2151,8 @@ module Http2 =
         match result with
         | Some ctx ->
           let outTrailers = Trailers.get ctx
-          do! x.writeResponseOnStream streamId ctx.response outTrailers
+          let! response = x.checkedResponse ctx
+          do! x.writeResponseOnStream streamId response outTrailers
         | None ->
           // No web part matched: serve a 404.
           let notFound = { HttpResult.empty with status = HTTP_404.status }
@@ -1991,12 +2164,17 @@ module Http2 =
     /// `writeResponseOnStream`. Exceptions are swallowed and logged: a
     /// failing WebPart must not bring down the whole connection.
     member private x.dispatchStreamAsync (streamId: int32) (stream: StreamData) (webPart: WebPart) =
-      Async.Start (async {
-        try
-          do! x.dispatchStream streamId stream webPart
-        with ex ->
-          eprintfn "[Http2] stream dispatch failed: %s" ex.Message
-      })
+      // Marked here, on the read loop, so a second END_STREAM path can never
+      // start a second handler, and the stream is never pruned while it runs.
+      if not stream.dispatched then
+        stream.dispatched <- true
+        lock stream (fun () -> stream.handlerRunning <- true)
+        Async.Start (async {
+          try
+            do! x.dispatchStream streamId stream webPart
+          with ex ->
+            eprintfn "[Http2] stream dispatch failed: %s" ex.Message
+        })
 
     /// Process a completed header block. If the stream is in Idle / Open
     /// state and END_STREAM was set, dispatch immediately. If the block was
@@ -2004,6 +2182,28 @@ module Http2 =
     /// the fields as request trailers and (if END_STREAM) dispatch.
     member private x.completeHeaderBlock (streamId: int32) (fragment: byte[])
                                  (endStream: bool) (webPart: WebPart) = async {
+      // A new stream beyond `maxConcurrentStreams` is refused. Its block is
+      // still decoded first: skipping it would leave our HPACK dynamic table
+      // out of step with the client's.
+      if not (streams.ContainsKey streamId)
+         && streamId % 2 = 1 && streamId > highestClientStreamId
+         && streams.Count >= max 1 maxConcurrentStreams then
+        let decodedOk =
+          try
+            decodeHeaderBounded x.decodeDynamicTable localSettings.maxHeaderBlockSize fragment |> ignore
+            true
+          with
+          | HpackHeaderNameUppercaseException _ -> true
+          | _ -> false
+        if not decodedOk then
+          do! x.sendGoAwayAndStop CompressionError
+        else
+          highestClientStreamId <- streamId
+          rememberClosed streamId
+          do! x.resetStream streamId RefusedStream
+          if chargeAbuse true then
+            do! x.sendGoAwayAndStop EnhanceYourCalm
+      else
       match getOrCreateStream streamId true with
       | Result.Error err ->
         do! x.sendGoAwayAndStop err
@@ -2044,11 +2244,10 @@ module Http2 =
             // on the same stream are trailers.
             not (List.isEmpty stream.requestHeaders)
           let event = if endStream then RecvHeaders true else RecvHeaders false
-          match transitionStream stream.state event with
+          match transition stream event with
           | Result.Error err ->
             do! x.resetStream streamId err
-          | Ok newState ->
-            stream.state <- newState
+          | Ok _ ->
             if isTrailingBlock then
               // Trailers MUST come with END_STREAM (RFC 7540 §8.1).
               if not endStream then
@@ -2063,7 +2262,17 @@ module Http2 =
                   x.dispatchStreamAsync streamId stream webPart
             else
               stream.requestHeaders <- headers
-              if endStream then
+              // A declared body larger than `maxContentLength` is refused
+              // before any of it is received.
+              let declaredTooLarge =
+                headers |> List.exists (fun (n, v) ->
+                  n = "content-length"
+                  && (match Int64.TryParse(v.Trim()) with
+                      | true, cl -> cl > int64 facade.Runtime.maxContentLength
+                      | _ -> false))
+              if declaredTooLarge then
+                do! x.refuseOversizedBody streamId stream
+              elif endStream then
                 stream.endStreamReceived <- true
                 x.dispatchStreamAsync streamId stream webPart
     }
@@ -2151,14 +2360,29 @@ module Http2 =
             // we will replenish via WINDOW_UPDATE when the body is dispatched.
             match streams.TryGetValue header.streamIdentifier with
             | false, _ ->
+              // A stream that is closed (and pruned): the data is discarded,
+              // but it still counted against the connection window.
+              if bytes.Length > 0 then
+                do! x.writeFrameSerialized(
+                      { flags = 0uy; streamIdentifier = 0; padding = None },
+                      WindowUpdate bytes.Length)
               do! x.resetStream header.streamIdentifier StreamClosed
             | true, stream ->
               let evt = if endStream then RecvData true else RecvData false
-              match transitionStream stream.state evt with
+              if stream.dispatched && not stream.endStreamReceived then
+                // Already refused (413): discard what the client still had in
+                // flight, giving back its share of the connection window.
+                if bytes.Length > 0 then
+                  do! x.writeFrameSerialized(
+                        { flags = 0uy; streamIdentifier = 0; padding = None },
+                        WindowUpdate bytes.Length)
+              elif stream.bodyBuffer.Length + int64 bytes.Length > int64 facade.Runtime.maxContentLength then
+                do! x.refuseOversizedBody header.streamIdentifier stream
+              else
+              match transition stream evt with
               | Result.Error err ->
                 do! x.resetStream header.streamIdentifier err
               | Ok newState ->
-                stream.state <- newState
                 if bytes.Length > 0 then
                   stream.bodyBuffer.Write(bytes, 0, bytes.Length)
                   // Replenish inbound windows so the peer can keep sending.
@@ -2173,6 +2397,7 @@ module Http2 =
                 if endStream then
                   stream.endStreamReceived <- true
                   x.dispatchStreamAsync header.streamIdentifier stream webPart
+                if newState = Closed then tryPrune header.streamIdentifier stream
         | Settings (ack, s) when not ack ->
           do! x.applyPeerSettings s
         | Settings (true, _) ->
@@ -2234,10 +2459,14 @@ module Http2 =
               signalWindowUpdate ()
         | RstStream _errorCode ->
           match streams.TryGetValue header.streamIdentifier with
-          | true, s -> s.state <- Closed
+          | true, s ->
+            setState s Closed
+            tryPrune header.streamIdentifier s
           | _ -> ()
           // A writer blocked on this stream's window must notice the reset.
           signalWindowUpdate ()
+          if chargeAbuse true then
+            do! x.sendGoAwayAndStop EnhanceYourCalm
         | Priority (Some p) when p.streamIdentifier = header.streamIdentifier ->
           // RFC 7540 §5.3.1: a stream cannot depend on itself.
           do! x.resetStream header.streamIdentifier ProtocolError
@@ -2327,13 +2556,23 @@ module Http2 =
     member x.runReadLoop (webPart: WebPart) : Async<unit> = async {
       let mutable shouldRun = true
       while shouldRun && !alive do
-        let! readResult = Async.AwaitTask ((x.readRaw()).AsTask())
+        let! readResult = Async.AwaitTask ((x.readRawBounded()).AsTask())
         match readResult with
+        | Ok (_, null) ->
+          // RFC 9113 §4.2: larger than our SETTINGS_MAX_FRAME_SIZE. Refused
+          // from its header, before its payload is allocated or read.
+          do! x.sendGoAwayAndStop FrameSizeError
+          shouldRun <- false
         | Ok (header, rawPayload) ->
           try
             // RFC 7540 §4.1/§4.2/§6.x frame-level validation runs against the
             // raw payload before any per-type decoder is invoked.
-            let isIdle id = not (streams.ContainsKey id)
+            // A client stream id above the highest one opened is idle; the
+            // ones below it were opened (closed streams are pruned from the
+            // table, so the table alone cannot tell).
+            let isIdle id =
+              if id % 2 = 1 then id > highestClientStreamId
+              else not (streams.ContainsKey id)
             let action =
               validateFrame header rawPayload.Length
                             localSettings.maxFrameSize
@@ -2349,6 +2588,22 @@ module Http2 =
                                   && header.``type`` <> 9uy ->
                 FvConnError ProtocolError
               | _ -> action
+            // Frames that make the server work without moving a request
+            // forward are budgeted (PING/SETTINGS/empty-frame floods,
+            // CVE-2019-9512, CVE-2019-9515, CVE-2019-9518, and endless empty
+            // CONTINUATION frames, CVE-2024-27316).
+            let noProgress =
+              match header.``type`` with
+              | 0uy -> rawPayload.Length = 0 && not (testEndStream header.flags)
+              | 2uy | 6uy -> true
+              | 4uy -> (header.flags &&& 0x1uy) = 0uy
+              | 9uy -> rawPayload.Length = 0 && not (testEndHeaderFlag header.flags)
+              | 1uy | 3uy | 5uy | 7uy | 8uy -> false
+              | _ -> true
+            let action =
+              if noProgress && (action = FvAccept || action = FvIgnoreUnknown) && chargeAbuse false then
+                FvConnError EnhanceYourCalm
+              else action
             match action with
             | FvIgnoreUnknown ->
               // Silently discard the payload (already consumed) and keep
@@ -2427,6 +2682,8 @@ module Http2 =
           |> Seq.toList
         pseudo @ regular
       stream.bodyBuffer.Write(originalRequest.rawForm, 0, originalRequest.rawForm.Length)
+      stream.dispatched <- true
+      stream.handlerRunning <- true
       streams.[1] <- stream
       do! x.dispatchStream 1 stream webPart
     }
@@ -2456,8 +2713,13 @@ module Http2 =
               eprintfn "[Http2] upgrade-request dispatch failed: %s" ex.Message
           })
         | None -> ()
-        do! x.runReadLoop webPart
-        return Ok ()
+        let! loop = Async.Catch (x.runReadLoop webPart)
+        do! x.finish ()
+        match loop with
+        | Choice2Of2 ex ->
+          System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
+          return Ok ()
+        | Choice1Of2 () -> return Ok ()
     }
 
     /// Run the HTTP/2 connection-preface exchange for prior-knowledge mode
@@ -2493,8 +2755,13 @@ module Http2 =
       match prefaceResult with
       | Result.Error e -> return Result.Error e
       | Ok () ->
-        do! x.runReadLoop webPart
-        return Ok ()
+        let! loop = Async.Catch (x.runReadLoop webPart)
+        do! x.finish ()
+        match loop with
+        | Choice2Of2 ex ->
+          System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw()
+          return Ok ()
+        | Choice1Of2 () -> return Ok ()
     }
 
     member x.writeResponseToFrame (response: HttpResult) = async {

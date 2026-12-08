@@ -2179,3 +2179,241 @@ let http2RequestBindingTests (_ : SuaveConfig) =
         cts.Cancel()
         try serverTask.Wait(System.TimeSpan.FromSeconds 5.0) |> ignore with _ -> ()
   ]
+
+// ---------------------------------------------------------------------------
+// Hardening: frame size before allocation, body and stream limits, reset and
+// no-progress budgets, stream pruning, header validation.
+// ---------------------------------------------------------------------------
+
+/// A 32-bit error code at `offset` in a RST_STREAM or GOAWAY payload.
+let private errorCode (p: byte[]) (offset: int) =
+  (uint32 p.[offset] <<< 24) ||| (uint32 p.[offset + 1] <<< 16) ||| (uint32 p.[offset + 2] <<< 8) ||| uint32 p.[offset + 3]
+
+/// A raw HTTP/2 client over prior knowledge, for driving a server frame by frame.
+type private H2RawClient(port: int) =
+  let client = new System.Net.Sockets.TcpClient()
+  do client.Connect(System.Net.IPAddress.Loopback, port)
+  let stream = client.GetStream()
+  do stream.ReadTimeout <- 5000
+  let encoder = newDynamicTableForEncoding 4096
+  let decoder = newDynamicTableForDecoding 4096 4096
+
+  let readExact n =
+    let buf : byte[] = Array.zeroCreate n
+    let mutable offset = 0
+    let mutable closed = false
+    while offset < n && not closed do
+      let r = try stream.Read(buf, offset, n - offset) with _ -> 0
+      if r <= 0 then closed <- true else offset <- offset + r
+    if closed then None else Some buf
+
+  do
+    let preface = System.Text.Encoding.ASCII.GetBytes connectionPreface
+    stream.Write(preface, 0, preface.Length)
+
+  member _.Send (ftype: byte) (flags: byte) (streamId: int) (payload: byte[]) =
+    let n = payload.Length
+    let head =
+      [| byte (n >>> 16); byte (n >>> 8); byte n; ftype; flags
+         byte ((streamId >>> 24) &&& 0x7f); byte (streamId >>> 16); byte (streamId >>> 8); byte streamId |]
+    stream.Write(Array.append head payload, 0, head.Length + n)
+
+  /// HEADERS for a GET (or `meth`) of `path`, with END_HEADERS and optionally END_STREAM.
+  member x.Request (streamId: int) (meth: string) (path: string) (extra: (string * string) list) (endStream: bool) =
+    let block =
+      encodeHpackHeaderBlock encoder
+        ([ ":method", meth; ":scheme", "http"; ":authority", "localhost"; ":path", path ] @ extra)
+    x.Send 1uy (if endStream then 0x5uy else 0x4uy) streamId block
+
+  member x.RstStream (streamId: int) = x.Send 3uy 0uy streamId [| 0uy; 0uy; 0uy; 8uy |]
+
+  /// Write raw bytes, e.g. a frame header whose payload is never sent.
+  member _.Raw (bytes: byte[]) = stream.Write(bytes, 0, bytes.Length)
+
+  /// The next frame as (type, flags, stream id, payload), or None once closed.
+  member _.Read () =
+    match readExact 9 with
+    | None -> None
+    | Some h ->
+      let length = (int h.[0] <<< 16) ||| (int h.[1] <<< 8) ||| int h.[2]
+      let sid = ((int h.[5] &&& 0x7f) <<< 24) ||| (int h.[6] <<< 16) ||| (int h.[7] <<< 8) ||| int h.[8]
+      let payload = if length = 0 then Some [||] else readExact length
+      payload |> Option.map (fun p -> h.[3], h.[4], sid, p)
+
+  /// Read frames until one satisfies `pick`, returning its result; None if the
+  /// connection closes first.
+  member x.ReadUntil (pick: byte * byte * int * byte[] -> 'a option) =
+    let mutable result = None
+    let mutable go = true
+    while go do
+      match x.Read() with
+      | None -> go <- false
+      | Some f ->
+        match pick f with
+        | Some r -> result <- Some r; go <- false
+        | None -> ()
+    result
+
+  /// The :status of the response HEADERS on `streamId`.
+  member x.StatusOn (streamId: int) =
+    x.ReadUntil (fun (t, _, sid, p) ->
+      if t = 1uy && sid = streamId then
+        Hpack.decodeHeader decoder p |> List.tryFind (fun (n, _) -> n = ":status") |> Option.map snd
+      else None)
+
+  /// The error code of the next RST_STREAM on `streamId`.
+  member x.ResetOn (streamId: int) =
+    x.ReadUntil (fun (t, _, sid, p) -> if t = 3uy && sid = streamId then Some (errorCode p 0) else None)
+
+  /// The error code of the GOAWAY the server sends.
+  member x.GoAway () =
+    x.ReadUntil (fun (t, _, _, p) -> if t = 7uy then Some (errorCode p 4) else None)
+
+  interface IDisposable with member _.Dispose() = client.Dispose()
+
+[<Tests>]
+let http2HardeningTests (_ : SuaveConfig) =
+  let freePort () =
+    let l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    l.Start()
+    let port = (l.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    l.Stop()
+    port
+
+  /// Run `body` against a server for `app` with `maxContentLength`, after
+  /// setting the HTTP/2 limits (restored afterwards).
+  let withServer (maxContentLength: int) (streams: int) (resets: int) (noProgress: int) (app: WebPart) (body: int -> unit) =
+    let saved = Http2.maxConcurrentStreams, Http2.maxStreamResetsPerWindow, Http2.maxNoProgressFramesPerWindow
+    Http2.maxConcurrentStreams <- streams
+    Http2.maxStreamResetsPerWindow <- resets
+    Http2.maxNoProgressFramesPerWindow <- noProgress
+    let port = freePort ()
+    let cts = new System.Threading.CancellationTokenSource()
+    let cfg =
+      { defaultConfig with
+          bindings = [ HttpBinding.create HTTP System.Net.IPAddress.Loopback (uint16 port) ]
+          maxContentLength = maxContentLength
+          hideStartupMessage = true
+          cancellationToken = cts.Token }
+    let ready, serverTask = Web.startWebServerAsync cfg app
+    try
+      ready |> Async.RunSynchronously |> ignore
+      body port
+    finally
+      cts.Cancel()
+      try serverTask.Wait(TimeSpan.FromSeconds 5.0) |> ignore with _ -> ()
+      let a, b, c = saved
+      Http2.maxConcurrentStreams <- a
+      Http2.maxStreamResetsPerWindow <- b
+      Http2.maxNoProgressFramesPerWindow <- c
+
+  let ok = Successful.OK "ok"
+  let frameSizeError, refusedStream, enhanceYourCalm, protocolError, noError = 6u, 7u, 11u, 1u, 0u
+
+  testSequenced <| testList "Http2 hardening" [
+    testCase "a frame larger than SETTINGS_MAX_FRAME_SIZE is refused from its header" <| fun _ ->
+      withServer 1000 100 200 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        // Announce a 16 MiB frame and send none of it: the server must answer
+        // at once rather than wait for (and allocate) the payload.
+        c.Raw [| 0xFFuy; 0xFFuy; 0xFFuy; 0uy; 0uy; 0uy; 0uy; 0uy; 1uy |]
+        Expect.equal (c.GoAway()) (Some frameSizeError) "GOAWAY(FRAME_SIZE_ERROR) without the payload")
+
+    testCase "a body larger than maxContentLength gets 413 and is never dispatched" <| fun _ ->
+      let dispatched = ref 0
+      let app : WebPart = fun ctx -> (Threading.Interlocked.Increment &dispatched.contents |> ignore; ok ctx)
+      withServer 10 100 200 1000 app (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "POST" "/" [] false
+        c.Send 0uy 0uy 1 (Array.zeroCreate 8)
+        c.Send 0uy 1uy 1 (Array.zeroCreate 8)
+        Expect.equal (c.StatusOn 1) (Some "413") "413 on the stream"
+        Expect.equal (c.ResetOn 1) (Some noError) "then RST_STREAM(NO_ERROR)"
+        // The connection is still usable.
+        c.Request 3 "GET" "/" [] true
+        Expect.equal (c.StatusOn 3) (Some "200") "next stream served"
+        Expect.equal dispatched.Value 1 "only the second request reached the web part")
+
+    testCase "a declared content-length larger than maxContentLength gets 413 at once" <| fun _ ->
+      withServer 10 100 200 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "POST" "/" [ "content-length", "1000000" ] false
+        Expect.equal (c.StatusOn 1) (Some "413") "413 before any DATA")
+
+    testCase "reset streams still count against maxConcurrentStreams while their handler runs" <| fun _ ->
+      use release = new Threading.ManualResetEventSlim(false)
+      let blocking : WebPart = fun ctx -> async {
+        release.Wait(TimeSpan.FromSeconds 10.) |> ignore
+        return! ok ctx }
+      withServer 1000 2 200 1000 blocking (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "GET" "/" [] true
+        c.RstStream 1
+        c.Request 3 "GET" "/" [] true
+        c.RstStream 3
+        c.Request 5 "GET" "/" [] true
+        let refused = c.ResetOn 5
+        release.Set()
+        Expect.equal refused (Some refusedStream) "third stream refused while two handlers run")
+
+    testCase "closed streams are pruned, so sequential requests never hit the stream limit" <| fun _ ->
+      withServer 1000 2 200 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        for i in 0 .. 19 do
+          let sid = 2 * i + 1
+          c.Request sid "GET" "/" [] true
+          Expect.equal (c.StatusOn sid) (Some "200") (sprintf "request %d served" i))
+
+    testCase "HEADERS on a closed (pruned) stream is a STREAM_CLOSED connection error" <| fun _ ->
+      withServer 1000 100 200 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "POST" "/" [] false
+        c.RstStream 1
+        c.Request 1 "GET" "/" [] true
+        Expect.equal (c.GoAway()) (Some 5u) "GOAWAY(STREAM_CLOSED)")
+
+    testCase "too many stream resets close the connection with ENHANCE_YOUR_CALM" <| fun _ ->
+      withServer 1000 100 5 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        for i in 0 .. 5 do
+          let sid = 2 * i + 1
+          c.Request sid "POST" "/" [] false
+          c.RstStream sid
+        Expect.equal (c.GoAway()) (Some enhanceYourCalm) "GOAWAY(ENHANCE_YOUR_CALM)")
+
+    testCase "a PING flood closes the connection with ENHANCE_YOUR_CALM" <| fun _ ->
+      withServer 1000 100 200 10 ok (fun port ->
+        use c = new H2RawClient(port)
+        for _ in 0 .. 20 do c.Send 6uy 0uy 0 (Array.zeroCreate 8)
+        Expect.equal (c.GoAway()) (Some enhanceYourCalm) "GOAWAY(ENHANCE_YOUR_CALM)")
+
+    testCase "endless empty CONTINUATION frames close the connection with ENHANCE_YOUR_CALM" <| fun _ ->
+      withServer 1000 100 200 10 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        let block = encodeHpackHeaderBlock (newDynamicTableForEncoding 4096) [ ":method", "GET" ]
+        c.Send 1uy 0uy 1 block
+        for _ in 0 .. 20 do c.Send 9uy 0uy 1 [||]
+        Expect.equal (c.GoAway()) (Some enhanceYourCalm) "GOAWAY(ENHANCE_YOUR_CALM)")
+
+    testCase "a request header value with CR LF is malformed" <| fun _ ->
+      withServer 1000 100 200 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "GET" "/" [ "x-note", "a\r\nx-injected: 1" ] true
+        Expect.equal (c.ResetOn 1) (Some protocolError) "RST_STREAM(PROTOCOL_ERROR)")
+
+    testCase "a response header value with CR LF is replaced by a 500" <| fun _ ->
+      withServer 1000 100 200 1000 (Writers.setHeader "x-note" "a\r\nx-injected: 1" >=> ok) (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "GET" "/" [] true
+        Expect.equal (c.StatusOn 1) (Some "500") "500 instead of the invalid response")
+  ]
