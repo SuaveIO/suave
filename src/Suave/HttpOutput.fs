@@ -121,6 +121,22 @@ module ByteConstants =
       i <- i + 1
     ascii
 
+  /// RFC 9110 §5.6.2 token characters, the only ones allowed in a header name.
+  let private tokenChars =
+    System.Buffers.SearchValues.Create(
+      "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".AsSpan())
+
+  /// CR, LF and NUL, never allowed in a header value or reason phrase (RFC 9110 §5.5).
+  let private lineBreakChars = System.Buffers.SearchValues.Create("\r\n\000".AsSpan())
+
+  /// A header name that can be written as is: a non-empty token.
+  let isValidHeaderName (name : string) =
+    not (isNull name) && name.Length > 0 && name.AsSpan().IndexOfAnyExcept(tokenChars) < 0
+
+  /// A header value or reason phrase that cannot end the line it is written on.
+  let isValidFieldValue (value : string) =
+    value.AsSpan().IndexOfAny(lineBreakChars) < 0
+
 /// Runs an Async to completion as a ValueTask, for awaiting a WebPart from the
 /// Task-based request pipeline. It behaves like `Async.StartImmediateAsTask` with the
 /// default cancellation token (what `let!` on an Async in `task { }` uses), but reuses
@@ -561,7 +577,53 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
   member this.executeTask task =
     async.TryWith(task, handleError)
 
-  member this.writeResponse (newCtx:HttpContext) =
+  /// The first header, or the reason phrase, that would break the response
+  /// head: a name that is not a token, or CR, LF or NUL in a value. Null when
+  /// the head is safe to write.
+  static member internal invalidHeadField (r : HttpResult) : string =
+    if not (ByteConstants.isValidFieldValue r.status.reason) then "reason phrase"
+    else
+      let mutable invalid = null
+      let mutable rest = r.headers
+      while isNull invalid && not (List.isEmpty rest) do
+        let name, value = List.head rest
+        if not (ByteConstants.isValidHeaderName name && ByteConstants.isValidFieldValue value) then
+          invalid <- "header " + (if isNull name then "(null)" else name)
+        rest <- List.tail rest
+      invalid
+
+  /// A response whose head would let a value end its line, and so inject
+  /// headers or a whole response, is replaced by the error handler's answer, or
+  /// by a bare 500 when that answer is invalid too.
+  member private this.replaceInvalidResponse (newCtx : HttpContext) (field : string) = task {
+    let ex = ArgumentException($"The response {field} contains a character not allowed in an HTTP header")
+    let errorCtx = { newCtx with response = HttpResult.empty }
+    let! handled =
+      try runtime.errorHandler ex "invalid response header" errorCtx |> Async.StartImmediateAsTask
+      with ex -> Task.FromResult None
+    let fallback =
+      { newCtx with
+          response =
+            { status = HTTP_500.status; headers = []; writePreamble = true
+              content = Bytes (Globals.UTF8.GetBytes HTTP_500.message) } }
+    return
+      match handled with
+      | Some ctx when ctx.response.writePreamble && isNull (HttpOutput.invalidHeadField ctx.response) -> ctx
+      | _ -> fallback
+  }
+
+  member this.writeResponse (newCtx:HttpContext) : Task<unit> =
+    if newCtx.response.writePreamble then
+      let invalid = HttpOutput.invalidHeadField newCtx.response
+      if isNull invalid then this.writeResponseUnchecked newCtx
+      else
+        task {
+          let! replaced = this.replaceInvalidResponse newCtx invalid
+          do! this.writeResponseUnchecked replaced
+        }
+    else this.writeResponseUnchecked newCtx
+
+  member private this.writeResponseUnchecked (newCtx:HttpContext) =
     task{
       if newCtx.response.writePreamble then
         do! this.writePreamble newCtx.response

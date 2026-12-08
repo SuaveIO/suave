@@ -73,23 +73,38 @@ let private namedInConnection (headers : seq<string * string>) =
 let private normalizeIp (ip : IPAddress) =
   if ip.IsIPv4MappedToIPv6 then ip.MapToIPv4() else ip
 
-/// A path segment of `.` or `..` (possibly percent-encoded) would be removed
-/// by `Uri`, letting `/../x` escape the upstream's base path.
-let private hasDotSegment (rawPath : string) =
-  rawPath.Split('/')
-  |> Array.exists (fun segment ->
-      match Uri.UnescapeDataString segment with
-      | "." | ".." -> true
-      | _ -> false)
+/// Whether a request path can be appended to the upstream's base path without
+/// leaving it. The path must be in origin form (start with `/`, RFC 9112
+/// §3.2.1): anything else, such as `@evil.example/` or an absolute URI, would
+/// change the authority it is appended to. A backslash, which `Uri` turns into
+/// `/`, or a `#` is refused, and so is a segment of `.` or `..` (possibly
+/// percent-encoded), which `Uri` would remove, letting `/../x` escape.
+let private isSafePath (rawPath : string) =
+  not (String.IsNullOrEmpty rawPath)
+  && rawPath.[0] = '/'
+  && rawPath.IndexOfAny([| '\\'; '#' |]) < 0
+  && rawPath.Split('/')
+     |> Array.forall (fun segment ->
+         match Uri.UnescapeDataString segment with
+         | "." | ".." -> false
+         | decoded -> decoded.IndexOf '\\' < 0)
 
+/// The URI to forward to, or None when it would not stay on the upstream's
+/// host and under its base path.
 let private targetUri (upstream : Uri) (request : HttpRequest) =
-  let basePath = upstream.AbsolutePath.TrimEnd '/'
-  let query = if String.IsNullOrEmpty request.rawQuery then "" else "?" + request.rawQuery
-  Uri(upstream.GetLeftPart(UriPartial.Authority) + basePath + request.rawPath + query)
+  if not (isSafePath request.rawPath) then None
+  else
+    let basePath = upstream.AbsolutePath.TrimEnd '/'
+    let query = if String.IsNullOrEmpty request.rawQuery then "" else "?" + request.rawQuery
+    match Uri.TryCreate(upstream.GetLeftPart(UriPartial.Authority) + basePath + request.rawPath + query, UriKind.Absolute) with
+    | true, target when Uri.Compare(target, upstream, UriComponents.SchemeAndServer, UriFormat.UriEscaped, StringComparison.OrdinalIgnoreCase) = 0
+                        && target.AbsolutePath.StartsWith(basePath, StringComparison.Ordinal) ->
+      Some target
+    | _ -> None
 
-let private buildRequest (options : ProxyOptions) (trusted : HashSet<IPAddress>) (upstream : Uri) (ctx : HttpContext) =
+let private buildRequest (options : ProxyOptions) (trusted : HashSet<IPAddress>) (target : Uri) (ctx : HttpContext) =
   let request = ctx.request
-  let message = new HttpRequestMessage(HttpMethod(request.rawMethod), targetUri upstream request)
+  let message = new HttpRequestMessage(HttpMethod(request.rawMethod), target)
   let remote = normalizeIp (ctx.clientIp false [])
   let fromTrustedProxy = trusted.Contains remote
   let dropped = namedInConnection request.headers
@@ -205,9 +220,9 @@ let proxyWith (options : ProxyOptions) (upstream : Uri) : WebPart =
   if options.timeout <= TimeSpan.Zero then
     invalidArg (nameof options) "The timeout must be positive"
   let trusted = HashSet<IPAddress>(options.trustedProxies |> Seq.map normalizeIp)
-  let forward ctx =
+  let forward target ctx =
     task {
-      use message = buildRequest options trusted upstream ctx
+      use message = buildRequest options trusted target ctx
       use timeout = new CancellationTokenSource(options.timeout)
       try
         // `ResponseHeadersRead` keeps the body streaming instead of buffering it.
@@ -222,8 +237,9 @@ let proxyWith (options : ProxyOptions) (upstream : Uri) : WebPart =
           return! failWith HTTP_502 "Unable to proxy the request." ctx
     }
   fun ctx ->
-    if hasDotSegment ctx.request.rawPath then failWith HTTP_400 "Bad Request" ctx
-    else Async.AwaitTask (forward ctx)
+    match targetUri upstream ctx.request with
+    | Some target -> Async.AwaitTask (forward target ctx)
+    | None -> failWith HTTP_400 "Bad Request" ctx
 
 /// Forwards requests to `upstream` with `defaultProxyOptions`. See `proxyWith`.
 let proxy (upstream : Uri) : WebPart =
