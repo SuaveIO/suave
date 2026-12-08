@@ -572,6 +572,20 @@ let proxyForwardingTests (_ : SuaveConfig) =
       use reader = new StreamReader(s)
       Expect.stringStarts (reader.ReadToEnd()) "HTTP/1.1 400" "rejected"
 
+    testCase "targets that are not a path under the upstream are refused" <| fun _ ->
+      use based = new EphemeralServer(proxy (Uri(upstream.Value.Url "/api")))
+      let statusFor (target : string) =
+        use client = new TcpClient()
+        client.Connect(IPAddress.Loopback, based.Uri.Port)
+        let s = client.GetStream()
+        let req = Encoding.ASCII.GetBytes ("GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        s.Write(req, 0, req.Length)
+        use reader = new StreamReader(s)
+        reader.ReadLine()
+      for target in [ "@example.invalid/x"; ":1@example.invalid/x"; "http://example.invalid/x"; "*"
+                      "/a\\..\\..\\admin"; "/a/%5C..%5Cadmin"; "/a#frag" ] do
+        Expect.stringStarts (statusFor target) "HTTP/1.1 400" target
+
     testCase "end-to-end headers are forwarded, hop-by-hop ones are not" <| fun _ ->
       let _, body =
         sendFront "GET" "/h" [ "x-api-key", "secret"; "Cookie", "sid=abc"; "Authorization", "Bearer t"

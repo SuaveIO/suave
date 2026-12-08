@@ -173,7 +173,7 @@ module Redirection =
     >=> response HTTP_302 (
       Encoding.UTF8.GetBytes("<html>
   <body>
-    <a href=\"" + location  + "\">" + HTTP_302.message + "</a>
+    <a href=\"" + System.Net.WebUtility.HtmlEncode location + "\">" + HTTP_302.message + "</a>
   </body>
 </html>"))
 
@@ -183,7 +183,7 @@ module Redirection =
     >=> response HTTP_303 (
       Encoding.UTF8.GetBytes("<html>
   <body>
-    <a href=\"" + location + "\">" + HTTP_303.message + "</a>
+    <a href=\"" + System.Net.WebUtility.HtmlEncode location + "\">" + HTTP_303.message + "</a>
   </body>
 </html>"))
 
@@ -745,7 +745,7 @@ module Files =
     let result = new StringBuilder()
 
     let filesize  (x : FileSystemInfo) =
-      if (x.Attributes ||| FileAttributes.Directory = FileAttributes.Directory) then
+      if x.Attributes.HasFlag FileAttributes.Directory then
         String.Format("{0,-14}",System.Net.WebUtility.HtmlEncode("<DIR>"))
       else
         String.Format("{0,14}", (new FileInfo(x.FullName)).Length)
@@ -754,7 +754,7 @@ module Files =
       t.ToString("MM-dd-yy") + "  " + t.ToString("hh:mmtt")
 
     let buildLine (x : FileSystemInfo) =
-      result.Append(x.LastWriteTime.ToString() + "       " + filesize(x) + " " + x.Name + "<br/>\n")
+      result.Append(x.LastWriteTime.ToString() + "       " + filesize(x) + " " + System.Net.WebUtility.HtmlEncode x.Name + "<br/>\n")
       |> ignore
 
     if Directory.Exists dirname then
