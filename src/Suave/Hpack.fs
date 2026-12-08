@@ -119,6 +119,9 @@ module Hpack =
     member val numOfEntries  = numOfEntries with get,set
     member val maxNumOfEntries  = maxNumOfEntries with get,set
     member val dynamicTableSize = dynamicTableSize with get,set
+    /// The table's current maximum size in octets (RFC 7541 §4.2): entries
+    /// are evicted, oldest first, to keep `dynamicTableSize` within it.
+    member val maxDynamicTableSize : int = maxDynamicTableSize with get,set
 
   let staticHeaderList : HeaderList = [
     (":authority", "")
@@ -718,11 +721,14 @@ if I < 2^N - 1, encode I on N bits
     dyntbl.dynamicTableSize <- dsize'
     e
 
+  /// Evict entries, oldest first, until the table fits its maximum size in
+  /// octets (RFC 7541 §4.4). It compared the size with the number of slots,
+  /// so a table was not kept within its size.
   let adjustTableSize (dyntbl:DynamicTable) : Entry list =
     let rec adjust es =
       let dsize = dyntbl.dynamicTableSize
-      let maxsize = dyntbl.maxNumOfEntries
-      if dsize <= maxsize then
+      let maxsize = dyntbl.maxDynamicTableSize
+      if dsize <= maxsize || dyntbl.numOfEntries = 0 then
         es
       else 
         let e = removeEnd dyntbl
@@ -730,16 +736,26 @@ if I < 2^N - 1, encode I on N bits
     adjust []
 
   let insertEntry (ent : Entry) (dynbtl : DynamicTable) =
-    let i = dynbtl.offset
-    dynbtl.offset <- adj dynbtl.maxNumOfEntries (dynbtl.offset - 1)
-    dynbtl.circularTable.[i] <- ent
-    dynbtl.numOfEntries <- dynbtl.numOfEntries + 1
-    dynbtl.dynamicTableSize <- dynbtl.dynamicTableSize + ent.size
+    // Evict before inserting (RFC 7541 §4.4), on both sides: the decoder must
+    // drop exactly what the peer's encoder drops, or later indexed references
+    // resolve to other headers. Evicting first also keeps the ring buffer
+    // from overwriting its oldest slot. An entry larger than the table
+    // empties it and is not kept.
+    let rec evict es =
+      if dynbtl.numOfEntries > 0
+         && dynbtl.dynamicTableSize + ent.size > dynbtl.maxDynamicTableSize then
+        evict (removeEnd dynbtl :: es)
+      else es
+    let es = evict []
     match dynbtl.codeInfo with
-    | EncodeInfo (rev, _) ->
-      let es = adjustTableSize dynbtl
-      deleteRevIndexList es rev
+    | EncodeInfo (rev, _) -> deleteRevIndexList es rev
     | _ -> ()
+    if ent.size <= dynbtl.maxDynamicTableSize then
+      let i = dynbtl.offset
+      dynbtl.offset <- adj dynbtl.maxNumOfEntries (dynbtl.offset - 1)
+      dynbtl.circularTable.[i] <- ent
+      dynbtl.numOfEntries <- dynbtl.numOfEntries + 1
+      dynbtl.dynamicTableSize <- dynbtl.dynamicTableSize + ent.size
 
   let literalHeaderFieldWithIncrementalIndexingIndexedName dyntbl wbuf huff v ent hidx =
     fromHIndexToIndex dyntbl hidx |> indexedName wbuf huff 6 set01 v
@@ -834,7 +850,14 @@ if I < 2^N - 1, encode I on N bits
     // when the second update restored the size to the advertised maximum.
     size <= limiref
 
-  let renewDynamicTable size dyntbl =
+  /// Apply a dynamic table size update (RFC 7541 §6.3): the new maximum,
+  /// evicting entries that no longer fit. It used to be ignored.
+  let renewDynamicTable size (dyntbl : DynamicTable) =
+    dyntbl.maxDynamicTableSize <- size
+    let evicted = adjustTableSize dyntbl
+    match dyntbl.codeInfo with
+    | EncodeInfo (rev, _) -> deleteRevIndexList evicted rev
+    | _ -> ()
     dyntbl
 
   let tableSizeUpdate (dyntbl : DynamicTable) (w: Byte) (rbuf:  MemoryStream) =

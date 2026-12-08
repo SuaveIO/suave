@@ -298,7 +298,7 @@ module Http2 =
     let code = BitConverter.ToUInt32(checkEndianness codeData, 0)
     RstStream (toErrorCode (int code))
 
-  let parseSettings (header: FrameHeader) (payload: byte[]) =
+  let rec parseSettings (header: FrameHeader) (payload: byte[]) =
     assert(header.``type`` = 4uy)
     // Receipt of a SETTINGS frame with the ACK flag set and a length field value other
     // than 0 MUST be treated as a connection error
@@ -306,7 +306,13 @@ module Http2 =
     // RFC 7540 §6.5: SETTINGS payload length MUST be a multiple of 6 octets.
     if payload.Length % 6 <> 0 then
       failwithf "Invalid SETTINGS frame length: %d (must be a multiple of 6)" payload.Length
-    let mutable settings = defaultSetting
+    Settings (ack, applySettingsPayload defaultSetting payload)
+
+  /// Apply the parameters of a SETTINGS payload to `current`; parameters the
+  /// frame does not carry keep their values (RFC 9113 §6.5.3: each frame
+  /// updates only what it lists).
+  and applySettingsPayload (current: Settings) (payload: byte[]) =
+    let mutable settings = current
     let mutable i = 0
     while i + 6 <= payload.Length do
       let idBytes = [| payload.[i + 1]; payload.[i] |] // network order -> host
@@ -324,8 +330,7 @@ module Http2 =
         // RFC 7540 §6.5.2: unknown identifiers MUST be ignored.
         | _ -> settings
       i <- i + 6
-
-    Settings (ack, settings)
+    settings
 
   let parsePushPromise (header: FrameHeader) (payload: byte[]) =
     assert(header.``type`` = 5uy)
@@ -465,8 +470,10 @@ module Http2 =
       elif rawLen <> 8 then FvConnError FrameSizeError
       else FvAccept
     | 7uy -> // GOAWAY
-      // RFC 7540 §6.8: GOAWAY MUST be sent on stream id 0.
+      // RFC 7540 §6.8: GOAWAY MUST be sent on stream id 0, and carries at
+      // least a last-stream-id and an error code.
       if header.streamIdentifier <> 0 then FvConnError ProtocolError
+      elif rawLen < 8 then FvConnError FrameSizeError
       else FvAccept
     | 8uy -> // WINDOW_UPDATE
       // RFC 7540 §6.9: WINDOW_UPDATE payload is exactly 4 bytes.
@@ -485,6 +492,29 @@ module Http2 =
       // RFC 7540 §4.1 / §5.5: implementations MUST ignore and discard any
       // frame that has a type that is unknown.
       FvIgnoreUnknown
+
+  /// Checks on a DATA, HEADERS or PUSH_PROMISE payload that need its flags
+  /// and bytes: the pad length must leave room for what precedes it (RFC 9113
+  /// §6.1, §6.2, §6.6: padding as long as the payload is a PROTOCOL_ERROR),
+  /// and a HEADERS frame with the PRIORITY flag must carry the 5-byte
+  /// priority block. The parsers assumed both and failed with an exception,
+  /// answered as INTERNAL_ERROR.
+  let validatePadding (header: FrameHeader) (payload: byte[]) : ErrorCode option =
+    match header.``type`` with
+    | 0uy | 1uy | 5uy ->
+      let padded = (header.flags &&& 0x8uy) = 0x8uy
+      let fixedPart =
+        match header.``type`` with
+        | 1uy when (header.flags &&& 0x20uy) = 0x20uy -> 5
+        | 5uy -> 4
+        | _ -> 0
+      if padded then
+        if payload.Length < 1 then Some ProtocolError
+        elif 1 + int payload.[0] + fixedPart > payload.Length then Some ProtocolError
+        else None
+      elif fixedPart > payload.Length then Some ProtocolError
+      else None
+    | _ -> None
 
   /// Validate the individual entries of a SETTINGS payload against the
   /// per-identifier rules in RFC 7540 §6.5.2. The decoded `parseSettings`
@@ -665,10 +695,11 @@ module Http2 =
     let info = EncodeInfo(newrevIndex (), None)
     newDynamicTable maxSize info
 
-  let newDynamicTableForDecoding maxsiz huftmpsiz =
-    let buf = Array.zeroCreate huftmpsiz
-    let decoder = decode buf huftmpsiz
-    newDynamicTable maxsiz (DecodeInfo(decoder,maxsiz))
+  /// A decoding table of `maxsiz` octets. `huftmpsiz` is no longer used:
+  /// Huffman strings are decoded into a buffer sized for each one, so a
+  /// header longer than a fixed buffer no longer fails the connection.
+  let newDynamicTableForDecoding maxsiz (huftmpsiz : int) =
+    newDynamicTable maxsiz (DecodeInfo(decodeSized, maxsiz))
 
   open Suave.Utils
   open System.Threading
@@ -1740,13 +1771,24 @@ module Http2 =
       try
         if finished then () else
         let block = encodeHpackHeaderBlock x.encodeDynamicTable headers
-        let flags =
-          let f = setEndHeader 0uy
-          if endStream then setEndStream f else f
-        let! _ =
-          Async.AwaitTask
-            ((x.write ({ flags = flags; streamIdentifier = streamId; padding = None },
-                       Headers(None, block))).AsTask())
+        // A block larger than the peer's SETTINGS_MAX_FRAME_SIZE goes out as
+        // a HEADERS frame and CONTINUATION frames (RFC 9113 §6.10), with
+        // nothing in between (we hold the write mutex). END_STREAM belongs on
+        // the HEADERS frame, END_HEADERS on the last frame of the block.
+        let maxFrame = max 1 peerSettings.maxFrameSize
+        let chunk i = Array.sub block (i * maxFrame) (min maxFrame (block.Length - i * maxFrame))
+        let frames = max 1 ((block.Length + maxFrame - 1) / maxFrame)
+        for i in 0 .. frames - 1 do
+          let last = i = frames - 1
+          let fragment = if frames = 1 then block else chunk i
+          let flags =
+            let f = if last then setEndHeader 0uy else 0uy
+            if i = 0 && endStream then setEndStream f else f
+          let payload = if i = 0 then Headers(None, fragment) else Continuation fragment
+          let! _ =
+            Async.AwaitTask
+              ((x.write ({ flags = flags; streamIdentifier = streamId; padding = None }, payload)).AsTask())
+          ()
         return ()
       finally
         writeMutex.Release() |> ignore
@@ -1984,10 +2026,18 @@ module Http2 =
       | SocketTask writer ->
         do! x.writeSocketTaskResponse streamId response writer trailers
       | content ->
+        // A response to HEAD, and a 1xx, 204 or 304 response, has no body
+        // (RFC 9110 §6.4.1); it used to be sent anyway.
+        let isHead =
+          match streams.TryGetValue streamId with
+          | true, s -> s.requestHeaders |> List.exists (fun (n, v) -> n = ":method" && v = "HEAD")
+          | _ -> false
+        let code = response.status.code
+        let bodyAllowed = not isHead && code >= 200 && code <> 204 && code <> 304
         // Body bytes (empty for NullContent).
         let bodyBytes =
           match content with
-          | Bytes bs -> bs
+          | Bytes bs when bodyAllowed -> bs
           | _ -> [||]
         let hasTrailers = not (List.isEmpty trailers)
         let bodyHasData = bodyBytes.Length > 0
@@ -2128,6 +2178,21 @@ module Http2 =
           if qix < 0 then path, ""
           else path.Substring(0, qix), path.Substring(qix + 1)
         let bodyBytes = stream.bodyBuffer.ToArray()
+        // A multipart/form-data body is parsed into `files` and
+        // `multiPartFields`, as over HTTP/1.1; they were always empty. The
+        // raw body stays in `rawForm`.
+        let files = List<HttpUpload>()
+        let fields = List<string * string>()
+        let tempFiles = List<string>()
+        let multipartError =
+          match regularHeaders |> List.tryFind (fun (n, _) -> n = "content-type") with
+          | Some (_, ct) when ct.StartsWith("multipart/form-data", StringComparison.OrdinalIgnoreCase) ->
+            try
+              match MultipartBody.parse facade.Runtime ct bodyBytes files fields tempFiles with
+              | Ok () -> None
+              | Result.Error e -> Some e
+            with ex -> Some ex.Message
+          | _ -> None
         let req =
           { HttpRequest.empty with
               httpVersion = "HTTP/2.0"
@@ -2137,7 +2202,24 @@ module Http2 =
               rawQuery    = rawQuery
               rawHost     = authority
               rawForm     = bodyBytes
-              headers     = ResizeArray<_>(regularHeaders) }
+              headers     = ResizeArray<_>(regularHeaders)
+              files           = files
+              multiPartFields = fields }
+        // Upload temp files are deleted once the response is written, as over
+        // HTTP/1.1.
+        use _deleteTempFiles =
+          { new IDisposable with
+              member _.Dispose() =
+                for path in tempFiles do
+                  try File.Delete path with _ -> () }
+        match multipartError with
+        | Some message ->
+          let badRequest =
+            { HttpResult.empty with
+                status = HTTP_400.status
+                content = Bytes (Globals.UTF8.GetBytes ("Bad Request: " + message)) }
+          do! x.writeResponseOnStream streamId badRequest []
+        | None ->
         let baseCtx =
           { request    = req
             userState  = Globals.DictionaryPool.Get()
@@ -2618,7 +2700,7 @@ module Http2 =
             | FvAccept ->
               // For non-ACK SETTINGS frames, validate the individual setting
               // values (RFC 7540 §6.5.2) before parsing/applying.
-              let mutable settingsValueErr : ErrorCode option = None
+              let mutable settingsValueErr : ErrorCode option = validatePadding header rawPayload
               if header.``type`` = 4uy
                  && (header.flags &&& 0x1uy) = 0uy then
                 match validateSettingsValues rawPayload with
@@ -2630,7 +2712,11 @@ module Http2 =
                 shouldRun <- false
               | None ->
                 let payload =
-                  payloadDecoders.[int header.``type``] header rawPayload
+                  if header.``type`` = 4uy && (header.flags &&& 0x1uy) = 0uy then
+                    // A SETTINGS frame updates the peer's current settings.
+                    Settings (false, applySettingsPayload peerSettings rawPayload)
+                  else
+                    payloadDecoders.[int header.``type``] header rawPayload
                 do! x.handleFrame header payload webPart
           with ex ->
             // Defensive: any unhandled exception in dispatch becomes a

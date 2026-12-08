@@ -68,6 +68,7 @@
     <Compile Include="HttpOutput.fs" />
     <Compile Include="ConnectionHealthChecker.fs" />
     <Compile Include="ConnectionFacade.fs" />
+    <Compile Include="MultipartBody.fs" />
     <Compile Include="Http2.fs" />
     <Compile Include="Cookie.fsi" />
     <Compile Include="Cookie.fs" />
