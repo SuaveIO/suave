@@ -97,6 +97,22 @@ module Writers =
   /// </remarks>
   val setMimeType : mimeType:string -> WebPart
 
+  /// <summary><para>
+  /// Compress this response with gzip or deflate, as the client accepts, when
+  /// its content type is compressible and it is over 500 bytes.
+  /// </para><para>
+  /// Responses built by web parts are not compressed unless they opt in with
+  /// this (or `Compression.compressDynamicResponses` is set). Compressing a
+  /// response that holds a secret, such as a CSRF token or session data, next
+  /// to text the client chose (a search term, a query parameter) lets an
+  /// attacker who can see the encrypted response sizes recover the secret one
+  /// character at a time (the BREACH attack). Opt in for responses that do
+  /// not mix the two. Files served by `Files` are compressed by MIME type
+  /// regardless.
+  /// </para></summary>
+  /// <example><code>path "/report" >=> Writers.compress >=> OK bigReport</code></example>
+  val compress : WebPart
+
 // http://www.web-cache.com/Writings/http-status-codes.html
 
 /// Control-flow functions, such as 100 Continue and 101 Switching Protocol.

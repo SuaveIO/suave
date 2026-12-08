@@ -114,6 +114,12 @@ module Writers =
 
   let setMimeType mimeType = setHeader "Content-Type" mimeType
 
+  let compress : WebPart =
+    fun ctx ->
+      if not (isNull ctx.userState) then
+        ctx.userState.[Compression.OptInKey] <- box true
+      succeed ctx
+
 // 1xx
 module Intermediate =
 

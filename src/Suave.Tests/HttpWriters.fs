@@ -575,7 +575,7 @@ let cookiesAndCompression cfg =
   let text = String.replicate 100 "compress me "
   let png = Array.create 2000 7uy
 
-  testList "cookies and compression" [
+  testSequenced <| testList "cookies and compression" [
     testCase "a corrupt auth cookie redirects to the login page and is cleared" <| fun _ ->
       let app = Authentication.authenticateWithLogin Cookie.CookieLife.Session "/login" (OK "in")
       for value in [ "@@@not-base64@@@"; "AAAA" ] do
@@ -603,28 +603,41 @@ let cookiesAndCompression cfg =
       Expect.equal (Compression.negotiateAlgorithm "gzip;q=0, deflate;q=0") None "nothing acceptable"
       Expect.equal (Compression.negotiateAlgorithm "br") None "nothing we have"
 
-    testCase "a compressible response is gzipped and carries Vary" <| fun _ ->
+    testCase "responses built by web parts are not compressed by default" <| fun _ ->
       let response = rawExchange (OK text) (get [ "Accept-Encoding", "gzip" ])
+      Expect.isFalse ((head response).Contains "content-encoding") "plain"
+      Expect.isFalse ((head response).Contains "vary") "no Vary: the response does not vary"
+
+    testCase "Writers.compress opts a response in: gzipped, with Vary" <| fun _ ->
+      let response = rawExchange (Writers.compress >=> OK text) (get [ "Accept-Encoding", "gzip" ])
       Expect.stringContains (head response) "content-encoding: gzip" "gzipped"
       Expect.stringContains (head response) "vary: accept-encoding" "Vary"
 
-    testCase "Vary is sent even when this client gets the plain body" <| fun _ ->
-      let response = rawExchange (OK text) (get [])
+    testCase "an opted-in response carries Vary even when this client gets the plain body" <| fun _ ->
+      let response = rawExchange (Writers.compress >=> OK text) (get [])
       Expect.isFalse ((head response).Contains "content-encoding") "plain"
       Expect.stringContains (head response) "vary: accept-encoding" "Vary"
 
+    testCase "compressDynamicResponses compresses without opting in" <| fun _ ->
+      Compression.compressDynamicResponses <- true
+      try
+        let response = rawExchange (OK text) (get [ "Accept-Encoding", "gzip" ])
+        Expect.stringContains (head response) "content-encoding: gzip" "gzipped"
+      finally
+        Compression.compressDynamicResponses <- false
+
     testCase "gzip;q=0 gets no gzip" <| fun _ ->
-      let response = rawExchange (OK text) (get [ "Accept-Encoding", "gzip;q=0" ])
+      let response = rawExchange (Writers.compress >=> OK text) (get [ "Accept-Encoding", "gzip;q=0" ])
       Expect.isFalse ((head response).Contains "content-encoding") "plain"
 
     testCase "already-compressed types are not compressed" <| fun _ ->
-      let app = Writers.setMimeType "image/png" >=> Successful.ok png
+      let app = Writers.compress >=> Writers.setMimeType "image/png" >=> Successful.ok png
       let response = rawExchange app (get [ "Accept-Encoding", "gzip" ])
       Expect.isFalse ((head response).Contains "content-encoding") "png sent as is"
       Expect.isFalse ((head response).Contains "vary") "no Vary"
 
     testCase "a response with its own Content-Encoding is left alone" <| fun _ ->
-      let app = Writers.setHeader "Content-Encoding" "br" >=> OK text
+      let app = Writers.compress >=> Writers.setHeader "Content-Encoding" "br" >=> OK text
       let response = rawExchange app (get [ "Accept-Encoding", "gzip" ])
       Expect.stringContains (head response) "content-encoding: br" "its own encoding"
       Expect.isFalse ((head response).Contains "content-encoding: gzip") "not gzipped on top"

@@ -239,26 +239,24 @@ let main argv =
       <p>When a binding fails to bind, <code>listening</code> raises the <code>SocketException</code> and the server task is faulted with it, so neither waits for ever. Cancelling the token stops the server cleanly: the task completes without an exception.</p>
 
       <h2>Compression Configuration</h2>
-      <p>Enable gzip compression for responses:</p>
+      <p>Files served by <code>Files</code> and <code>browse</code> are compressed with gzip or deflate when the client accepts it and the MIME type map marks their type as compressible. Responses that web parts build (<code>OK</code>, <code>Successful.ok</code> and the like) are not compressed unless they opt in with <code>Writers.compress</code>:</p>
       <div class="code-block">
         <pre><code>open Suave
-open Suave.Successful
+open Suave.Filters
 open Suave.Operators
-open Suave.Writers
-
-let config =
-  { defaultConfig with
-      bindings = [ HttpBinding.createSimple HTTP "0.0.0.0" 8080] }
+open Suave.Successful
 
 let app =
-  setHeader "Content-Encoding" "gzip" >=>
-  OK "Compressed response"
-
-[&lt;EntryPoint&gt;]
-let main argv =
-  startWebServer config app
-  0</code></pre>
+  choose [
+    // A large report with no secrets in it: worth compressing.
+    path "/report" &gt;=&gt; Writers.compress &gt;=&gt; OK (buildReport ())
+    // A page with a CSRF token and the user's search term: leave it uncompressed.
+    path "/search" &gt;=&gt; request (fun r -&gt; OK (searchPage r))
+  ]</code></pre>
       </div>
+      <p>An opted-in response is compressed only when its content type is compressible (<code>text/*</code>, JSON, XML, JavaScript, WebAssembly), it is larger than 500 bytes, it has no <code>Content-Encoding</code> of its own, and the client's <code>Accept-Encoding</code> accepts gzip or deflate. It carries <code>Vary: Accept-Encoding</code> so caches keep the compressed and plain versions apart.</p>
+      <p><strong>Why compression is opt-in:</strong> encryption hides what a response says but not how long it is, and compression makes the length depend on the content. When a response holds a secret, such as a CSRF token or session data, and also echoes text the client chose, such as a search term, an attacker who can make the victim's browser send requests and can see the encrypted traffic can guess the secret one character at a time: a guess that matches compresses better and makes the response shorter. This is the BREACH attack. Opt in for responses that do not mix secrets with client-supplied text.</p>
+      <p>To compress every compressible response, as earlier versions of Suave did, set <code>Compression.compressDynamicResponses &lt;- true</code> before starting the server.</p>
 
       <h2>Custom Mime Types</h2>
       <p>Add custom MIME types:</p>
