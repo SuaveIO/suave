@@ -103,8 +103,11 @@ module CookieStateStore =
   let stateful relativeExpiry secure : WebPart =
     context (fun ctx ->
 
+      // A state cookie that cannot be read (corrupt, or sealed with another
+      // server key) is replaced by an empty state, as when there is none; it
+      // used to be answered with 400, echoing the decryption error.
       let cipherTextCorrupt =
-        (fun s -> s.ToString()) >> RequestErrors.BAD_REQUEST >> Choice2Of2
+        fun _ -> Choice1Of2(Map.empty<string, obj> |> ctx.runtime.cookieSerialiser.serialise)
 
       // Both values are needed by `write`/`remove` when the state store is
       // updated later in the request, so that the cookie they re-generate

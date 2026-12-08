@@ -135,16 +135,19 @@ let equalsConstantTime (bits: byte []) (bobs: byte []) =
   xx = 0u
 
 let secretboxOpen (key : byte []) (cipherText : byte []) =
+  // The length is checked before the HMAC is located: a message shorter than
+  // the HMAC used to throw (a negative offset) instead of being reported.
+  if cipherText.Length < int (HMACLength + IVLength) then
+    Choice2Of2 (
+      TruncatedMessage ("cipher text length was " + (cipherText.Length.ToString()) + " but expected >= " + (HMACLength + IVLength).ToString()))
+  else
   let hmacCalc = hmacAtOffset key 0 (cipherText.Length - int HMACLength) cipherText
   let hmacGiven = Array.zeroCreate<byte> (int HMACLength)
   Array.blit cipherText (cipherText.Length - int HMACLength) // from
              hmacGiven  0                                    // to
              (int HMACLength)                                // # bytes for hmac
 
-  if cipherText.Length < int (HMACLength + IVLength) then
-    Choice2Of2 (
-      TruncatedMessage ("cipher text length was " + (cipherText.Length.ToString()) + " but expected >= " + (HMACLength + IVLength).ToString()))
-  elif not (equalsConstantTime hmacCalc hmacGiven) then
+  if not (equalsConstantTime hmacCalc hmacGiven) then
     Choice2Of2 (AlteredOrCorruptMessage "calculated HMAC does not match expected/given")
   else
     let iv = Array.zeroCreate<byte> (int IVLength)

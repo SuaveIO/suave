@@ -37,25 +37,74 @@ module Compression =
     | "deflate" -> Some (Deflate, Compression.deflateEncode)
     | _         -> None
 
+  /// The codings of an Accept-Encoding value with their q-values (RFC 9110
+  /// §12.5.3, §12.4.2): `gzip;q=0.5` is ("gzip", 0.5), a coding without q is
+  /// 1.0, and a malformed q-value counts as 0 (not acceptable).
+  let internal parseAcceptEncoding (value : string) : (string * float) list =
+    [ for item in value.Split(',') do
+        let parts = item.Split(';')
+        let name = parts.[0].Trim().ToLowerInvariant()
+        if name.Length > 0 then
+          let q =
+            parts
+            |> Array.skip 1
+            |> Array.tryPick (fun p ->
+                let p = p.Trim()
+                if p.StartsWith("q=", StringComparison.OrdinalIgnoreCase) then
+                  match Double.TryParse(p.Substring 2, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+                  | true, v -> Some (max 0.0 (min 1.0 v))
+                  | _ -> Some 0.0
+                else None)
+            |> Option.defaultValue 1.0
+          yield name, q ]
+
+  /// The algorithm an Accept-Encoding value asks for: gzip or deflate,
+  /// whichever has the higher q-value (gzip on a tie). `*` stands for a coding
+  /// not named, and q=0 means "not acceptable", so `gzip;q=0` gets no gzip.
+  let internal negotiateAlgorithm (value : string) =
+    let entries = parseAcceptEncoding value
+    let qOf name =
+      match entries |> List.tryFind (fun (n, _) -> n = name) with
+      | Some (_, q) -> q
+      | None ->
+        match entries |> List.tryFind (fun (n, _) -> n = "*") with
+        | Some (_, q) -> q
+        | None -> 0.0
+    let gzip, deflate = qOf "gzip", qOf "deflate"
+    if gzip <= 0.0 && deflate <= 0.0 then None
+    elif gzip >= deflate then Some GZIP
+    else Some Deflate
+
   let getEncoder (request : HttpRequest) =
     match request.header "accept-encoding" with
     | Choice1Of2 value ->
-      String.splita ',' value
-      |> Array.map String.trim
-      |> Array.tryPick loadEncoder
+      match negotiateAlgorithm value with
+      | Some GZIP -> Some (GZIP, Compression.gzipEncode)
+      | Some Deflate -> Some (Deflate, Compression.deflateEncode)
+      | _ -> None
     | _ -> None
 
   let parseEncoder (request : HttpRequest) =
     match request.header "accept-encoding" with
-    | Choice1Of2 value ->
-      String.splita ',' value
-      |> Array.map String.trim
-      |> Array.tryPick
-        (function
-         | "gzip"    -> Some GZIP
-         | "deflate" -> Some Deflate
-         | _         -> None)
+    | Choice1Of2 value -> negotiateAlgorithm value
     | _ -> None
+
+  /// Whether a response of this Content-Type is worth compressing: text, and
+  /// the structured-text application types (JSON, XML, JavaScript, SVG,
+  /// WebAssembly). Already-compressed formats (images, audio, video, archives,
+  /// fonts) are not. A response without one is Suave's default `text/html`.
+  let isCompressibleContentType (contentType : string) =
+    if isNull contentType then true
+    else
+      let mediaType =
+        (match contentType.IndexOf ';' with
+         | -1 -> contentType
+         | i -> contentType.Substring(0, i)).Trim().ToLowerInvariant()
+      mediaType.StartsWith "text/"
+      || mediaType.EndsWith "+json" || mediaType.EndsWith "+xml"
+      || mediaType = "application/json" || mediaType = "application/xml"
+      || mediaType = "application/javascript" || mediaType = "application/x-javascript"
+      || mediaType = "application/ecmascript" || mediaType = "application/wasm"
 
   /// Synchronous compression decision + transform.
   ///
@@ -70,14 +119,37 @@ module Compression =
   /// This replaces the previous `task { }`-wrapped version that paid for a state
   /// machine + Task box + header lookup + comma-split + Array.map/tryPick on
   /// every `Bytes` response, even when no compression was possible.
-  let transformSync (content : byte []) (ctx : HttpContext) : Algorithm option * byte [] =
+  /// The compression decision for a `Bytes` body: the algorithm used (if
+  /// any), the body to send, and whether the response varies by
+  /// Accept-Encoding, i.e. could be compressed for another client, so a cache
+  /// must store it per Accept-Encoding (`Vary`). A body is compressed only
+  /// when its size is in range, its Content-Type is compressible, the
+  /// response has no Content-Encoding of its own, and the client accepts
+  /// gzip or deflate.
+  let internal negotiate (content : byte []) (ctx : HttpContext) : struct (Algorithm option * byte [] * bool) =
     let len = content.Length
     if len <= MIN_BYTES_TO_COMPRESS || len >= MAX_BYTES_TO_COMPRESS then
-      None, content
+      struct (None, content, false)
     else
-      match getEncoder ctx.request with
-      | Some (n, encoder) -> Some n, encoder content
-      | None -> None, content
+      let header name =
+        ctx.response.headers
+        |> List.tryPick (fun (k, v) -> if String.equalsOrdinalCI k name then Some v else None)
+      if (header "content-encoding").IsSome
+         || not (isCompressibleContentType (defaultArg (header "content-type") null)) then
+        struct (None, content, false)
+      else
+        // Unless the response already says so (or varies on everything).
+        let vary =
+          match header "vary" with
+          | Some v -> not (String.containsTokenOrdinalCI "accept-encoding" v || v.Trim() = "*")
+          | None -> true
+        match getEncoder ctx.request with
+        | Some (n, encoder) -> struct (Some n, encoder content, vary)
+        | None -> struct (None, content, vary)
+
+  let transformSync (content : byte []) (ctx : HttpContext) : Algorithm option * byte [] =
+    let struct (encoding, body, _) = negotiate content ctx
+    encoding, body
 
   /// Backwards-compatible task wrapper; new call sites should prefer `transformSync`.
   let transform (content : byte []) (ctx : HttpContext) : Threading.Tasks.Task<Algorithm option * byte []> =

@@ -545,3 +545,87 @@ let requestResponseCorrectness cfg =
       let set = Cookie.parseResultCookie "s=YWJj==; Path=/"
       Expect.equal set.value "YWJj==" "base64 padding kept"
   ]
+
+[<Tests>]
+let cookiesAndCompression cfg =
+  /// Send `request` as is; everything the server sends until it closes.
+  let rawExchange app (request : string) =
+    let ctx = runWith cfg app
+    withContext (fun _ ->
+      let binding = SuaveConfig.firstBinding cfg
+      use client = new TcpClient(string binding.socketBinding.ip, int binding.socketBinding.port)
+      client.ReceiveTimeout <- 5000
+      use stream = client.GetStream()
+      let bytes = ASCII.bytes request
+      stream.Write(bytes, 0, bytes.Length)
+      use ms = new MemoryStream()
+      let buffer = Array.zeroCreate<byte> 4096
+      let mutable closed = false
+      while not closed do
+        let n = try stream.Read(buffer, 0, buffer.Length) with _ -> -1
+        if n <= 0 then closed <- true else ms.Write(buffer, 0, n)
+      Text.Encoding.Latin1.GetString(ms.ToArray())) ctx
+
+  let get headers =
+    sprintf "GET / HTTP/1.1\r\nHost: localhost\r\n%sConnection: close\r\n\r\n"
+      (headers |> List.map (fun (k, v) -> k + ": " + v + "\r\n") |> String.concat "")
+
+  let head (response : string) = response.Substring(0, response.IndexOf "\r\n\r\n").ToLowerInvariant()
+
+  let text = String.replicate 100 "compress me "
+  let png = Array.create 2000 7uy
+
+  testList "cookies and compression" [
+    testCase "a corrupt auth cookie redirects to the login page and is cleared" <| fun _ ->
+      let app = Authentication.authenticateWithLogin Cookie.CookieLife.Session "/login" (OK "in")
+      for value in [ "@@@not-base64@@@"; "AAAA" ] do
+        let response = rawExchange app (get [ "Cookie", "auth=" + value ])
+        Expect.stringStarts response "HTTP/1.1 302 " (value + ": redirected, not 500 or 400")
+        Expect.stringContains (head response) "location: /login" "to the login page"
+        Expect.stringContains (head response) "set-cookie: auth=" "the cookie is cleared"
+
+    testCase "a corrupt state cookie starts a fresh state" <| fun _ ->
+      let app = State.CookieStateStore.statefulForSession >=> OK "ok"
+      let response = rawExchange app (get [ "Cookie", "st=AAAA" ])
+      Expect.stringStarts response "HTTP/1.1 200 " "served with a new state"
+
+    testCase "secretboxOpen reports a message shorter than its HMAC" <| fun _ ->
+      let key = Crypto.generateStdKey ()
+      match Crypto.secretboxOpen key [| 1uy; 2uy; 3uy |] with
+      | Choice2Of2 (Crypto.TruncatedMessage _) -> ()
+      | other -> failtestf "expected TruncatedMessage, got %A" other
+
+    testCase "Accept-Encoding q-values are honoured" <| fun _ ->
+      Expect.equal (Compression.negotiateAlgorithm "gzip;q=0, deflate") (Some Compression.Deflate) "gzip refused"
+      Expect.equal (Compression.negotiateAlgorithm "gzip;q=0.5, deflate") (Some Compression.Deflate) "deflate preferred"
+      Expect.equal (Compression.negotiateAlgorithm "gzip, deflate") (Some Compression.GZIP) "gzip on a tie"
+      Expect.equal (Compression.negotiateAlgorithm "*;q=0.1") (Some Compression.GZIP) "wildcard"
+      Expect.equal (Compression.negotiateAlgorithm "gzip;q=0, deflate;q=0") None "nothing acceptable"
+      Expect.equal (Compression.negotiateAlgorithm "br") None "nothing we have"
+
+    testCase "a compressible response is gzipped and carries Vary" <| fun _ ->
+      let response = rawExchange (OK text) (get [ "Accept-Encoding", "gzip" ])
+      Expect.stringContains (head response) "content-encoding: gzip" "gzipped"
+      Expect.stringContains (head response) "vary: accept-encoding" "Vary"
+
+    testCase "Vary is sent even when this client gets the plain body" <| fun _ ->
+      let response = rawExchange (OK text) (get [])
+      Expect.isFalse ((head response).Contains "content-encoding") "plain"
+      Expect.stringContains (head response) "vary: accept-encoding" "Vary"
+
+    testCase "gzip;q=0 gets no gzip" <| fun _ ->
+      let response = rawExchange (OK text) (get [ "Accept-Encoding", "gzip;q=0" ])
+      Expect.isFalse ((head response).Contains "content-encoding") "plain"
+
+    testCase "already-compressed types are not compressed" <| fun _ ->
+      let app = Writers.setMimeType "image/png" >=> Successful.ok png
+      let response = rawExchange app (get [ "Accept-Encoding", "gzip" ])
+      Expect.isFalse ((head response).Contains "content-encoding") "png sent as is"
+      Expect.isFalse ((head response).Contains "vary") "no Vary"
+
+    testCase "a response with its own Content-Encoding is left alone" <| fun _ ->
+      let app = Writers.setHeader "Content-Encoding" "br" >=> OK text
+      let response = rawExchange app (get [ "Accept-Encoding", "gzip" ])
+      Expect.stringContains (head response) "content-encoding: br" "its own encoding"
+      Expect.isFalse ((head response).Contains "content-encoding: gzip") "not gzipped on top"
+  ]
