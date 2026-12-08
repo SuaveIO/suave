@@ -62,7 +62,11 @@ type SuaveConfig =
     /// Interval for connection health checks in milliseconds
     healthCheckIntervalMs : int
 
-    /// Maximum age for an active connection before it's considered stuck (seconds)
+    /// Maximum age, in seconds, of an active HTTP/1.x connection before the
+    /// health checker closes it, whatever it is doing (a long download
+    /// included). 0 or less disables it, the default: idle and slow clients
+    /// are closed by `Globals.keepAliveTimeout`, `requestHeadTimeout` and
+    /// `requestBodyTimeout` instead.
     maxConnectionAgeSeconds : int
 
     /// Optional sink factory for streaming multipart file parts without a temp file.

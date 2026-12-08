@@ -25,7 +25,7 @@ module Cookie =
           // no value is set
           None
 
-        | idx when idx > 1 ->
+        | idx when idx > 0 ->
           let name = String.trim (cookie.Substring(0, idx))
           let value = String.trim (cookie.Substring(idx + 1))
           Some (HttpCookie.createKV name value)
@@ -44,7 +44,8 @@ module Cookie =
       | _ -> None
     cookieString.Split(';')
     |> Array.map (fun (x : string) ->
-        let parts = x.Split('=')
+        // Only the first '=' separates name and value: base64 values end in '='.
+        let parts = x.Split('=', 2)
         if parts.Length > 1 then
           parts.[0].Trim(), parts.[1].Trim()
         else

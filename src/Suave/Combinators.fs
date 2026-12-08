@@ -489,6 +489,10 @@ module ServeResource =
       | Some value ->
         if ifNoneMatchMatches () then
           (NOT_MODIFIED >=> setEtagHeader) ctx
+        // RFC 9110 §13.1.3: If-Modified-Since is ignored when the request
+        // also has If-None-Match, and when its value is not a valid date.
+        elif (match ctx.request.header "if-none-match" with Choice1Of2 _ -> true | _ -> false) then
+          sendIt value.name value.compression ctx
         else
           match ctx.request.header "if-modified-since" with
           | Choice1Of2 v ->
@@ -499,7 +503,7 @@ module ServeResource =
               let lmSeconds = new DateTimeOffset(lm.Year, lm.Month, lm.Day, lm.Hour, lm.Minute, lm.Second, lm.Offset)
               if lmSeconds > date then sendIt value.name value.compression ctx
               else (NOT_MODIFIED >=> setEtagHeader) ctx
-            | Choice2Of2 _parse_error -> bad_request [||] ctx
+            | Choice2Of2 _parse_error -> sendIt value.name value.compression ctx
           | Choice2Of2 _ ->
             sendIt value.name value.compression ctx
       | None ->
@@ -567,6 +571,34 @@ module ContentRange =
     | Choice1Of2 rangeValue -> parseRange rangeValue total
     | Choice2Of2 _ -> NoRange
 
+  /// Whether a request's `If-Range` (RFC 9110 §13.1.5) still holds for a
+  /// representation last modified at `lastModified` with entity tag `etag`:
+  /// true without the header. An entity tag must match strongly (a weak tag
+  /// never does); a date must equal the last modification, to the second.
+  /// When it does not hold, the range is ignored and the whole representation
+  /// is sent, so a resumed download never splices two versions together.
+  let internal ifRangeHolds (context : HttpContext) (lastModified : DateTimeOffset) (etag : string option) =
+    match context.request.header "if-range" with
+    | Choice2Of2 _ -> true
+    | Choice1Of2 value ->
+      let value = value.Trim()
+      if value.StartsWith "\"" || value.StartsWith "W/" then
+        match etag with
+        | Some e -> not (value.StartsWith "W/") && not (e.StartsWith "W/") && e = value
+        | None -> false
+      else
+        match Parse.dateTimeOffset value with
+        | Choice1Of2 date ->
+          let lm = lastModified.ToUniversalTime()
+          let lmSeconds = DateTimeOffset(lm.Year, lm.Month, lm.Day, lm.Hour, lm.Minute, lm.Second, TimeSpan.Zero)
+          lmSeconds = date.ToUniversalTime()
+        | Choice2Of2 _ -> false
+
+  /// `rangeRequest`, ignoring the range when `If-Range` does not hold.
+  let internal conditionalRangeRequest (context : HttpContext) (total : int64) (lastModified : DateTimeOffset) (etag : string option) =
+    if ifRangeHolds context lastModified etag then rangeRequest context total
+    else NoRange
+
 module Files =
 
   open System
@@ -577,10 +609,20 @@ module Files =
   open ServeResource
   open ContentRange
 
+  /// <summary>
+  /// Compute a weak ETag for the file at the given path from its length and
+  /// last-write time. This is cheap (no file hashing), stable across processes,
+  /// and invalidates automatically when the file is modified.
+  /// </summary>
+  let fileEtag (fileName : string) : string =
+    let fi = FileInfo(fileName)
+    sprintf "W/\"%x-%x\"" fi.Length fi.LastWriteTimeUtc.Ticks
+
   let sendFile fileName (compression : bool) (ctx : HttpContext) =
     let fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite) :> Stream
     let total = fs.Length
-    match rangeRequest ctx total with
+    let lastModified = DateTimeOffset(FileInfo(fileName).LastWriteTime)
+    match conditionalRangeRequest ctx total lastModified (Some (fileEtag fileName)) with
     | Unsatisfiable ->
       fs.Dispose()
       let write (conn : Connection, _) = task {
@@ -641,16 +683,6 @@ module Files =
                 status = HTTP_200.status
                 content = SocketTask write } }
       |> succeed
-
-
-  /// <summary>
-  /// Compute a weak ETag for the file at the given path from its length and
-  /// last-write time. This is cheap (no file hashing), stable across processes,
-  /// and invalidates automatically when the file is modified.
-  /// </summary>
-  let fileEtag (fileName : string) : string =
-    let fi = FileInfo(fileName)
-    sprintf "W/\"%x-%x\"" fi.Length fi.LastWriteTimeUtc.Ticks
 
   let file fileName : WebPart =
     resource
@@ -759,7 +791,11 @@ module Files =
 
     if Directory.Exists dirname then
       let di = new DirectoryInfo(dirname)
-      (di.GetFileSystemInfos()) |> Array.sortBy (fun x -> x.Name) |> Array.iter buildLine
+      // Dot-files (`.env`, `.git`) are left out of the listing.
+      di.GetFileSystemInfos()
+      |> Array.filter (fun x -> not (x.Name.StartsWith '.'))
+      |> Array.sortBy (fun x -> x.Name)
+      |> Array.iter buildLine
       OK (result.ToString()) ctx
     else fail
 

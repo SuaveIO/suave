@@ -554,7 +554,10 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       // `exitHttpLoopWithError` suppresses the 400 response that would
       // otherwise be sent back as HTTP/1.1 bytes (and which h2spec
       // misparses as a truncated HTTP/2 frame, reporting "unexpected EOF").
-      if not (httpVersion.StartsWith("HTTP/", StringComparison.Ordinal)) then
+      if not (httpVersion.StartsWith("HTTP/", StringComparison.Ordinal)) && not runtime.http2Enabled then
+        // Without HTTP/2 there is no HTTP/2 client to tell: plain 400.
+        return Result.Error (InputDataError (None, "Invalid HTTP version"))
+      elif not (httpVersion.StartsWith("HTTP/", StringComparison.Ordinal)) then
         let goAwayBytes : byte[] =
           // 9-byte frame header (length=8, type=GOAWAY=7, flags=0, stream id=0)
           // followed by an 8-byte payload (last_stream_id=0, error_code=PROTOCOL_ERROR=1).
@@ -574,8 +577,8 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           // Best-effort: the peer is not necessarily speaking HTTP/2, so a
           // failed write is expected for plain noise. Surface it at debug
           // level so future preface-related regressions are observable.
-          try eprintfn "Suave.Http2: failed to write GOAWAY for invalid HTTP version: %s" ex.Message
-          with _ -> ()
+          if Globals.verbose then
+            Globals.writeMessage $"Suave.Http2: failed to write GOAWAY for invalid HTTP version: {ex.Message}"
         return Result.Error
           (ConnectionError ("Invalid HTTP version: " + httpVersion))
       else
@@ -995,7 +998,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
   member this.accept(binding) = task{
     let clientIp = (binding.ip.ToString())
     if Globals.verbose then
-      Console.WriteLine("[Conn:{0}] accept: {1} connected. Now has {2} connected", connectionId, clientIp, tracker.ActiveConnectionCount)
+      Globals.writeMessage $"[Conn:{connectionId}] accept: {clientIp} connected. Now has {tracker.ActiveConnectionCount} connected"
     connection.socketBinding <- binding
     // Server shutdown ends a pending receive by shutting the connection down, so
     // transports need not pass the server token to every read.
@@ -1008,10 +1011,10 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         | Ok () -> ()
         | Result.Error err ->
           if Globals.verbose then
-            do Console.WriteLine($"[Conn:{connectionId}] accept: Error: {err}")
+            do Globals.writeMessage $"[Conn:{connectionId}] accept: Error: {err}"
       with ex ->
         if Globals.verbose then
-          do Console.WriteLine($"[Conn:{connectionId}] accept: Exception: {ex.Message}")
+          do Globals.writeMessage $"[Conn:{connectionId}] accept: Exception: {ex.Message}"
     finally
       shutdownOnCancel.Dispose()
       // Before the connection goes back to the pool: the sweeper must not shut
@@ -1025,5 +1028,5 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
 
     this.recycleConnection()
     if Globals.verbose then
-        do Console.WriteLine("[Conn:{0}] accept:Disconnected {1}. {2} connected.", connectionId, clientIp, tracker.ActiveConnectionCount)
+        do Globals.writeMessage $"[Conn:{connectionId}] accept:Disconnected {clientIp}. {tracker.ActiveConnectionCount} connected."
   }

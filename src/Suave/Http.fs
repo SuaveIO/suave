@@ -367,18 +367,26 @@ module Http =
       x.clientHost true [ "x-forwarded-host" ]
 
     member x.path =
-      // UrlDecode only changes '%' escapes and '+'; skip its buffer allocation otherwise.
-      if x.rawPath.AsSpan().IndexOfAny('%', '+') < 0 then x.rawPath
-      else System.Net.WebUtility.UrlDecode x.rawPath
+      // Only '%' escapes are decoded: '+' means a space in a form-encoded
+      // query, not in a path (RFC 3986), so `/c++` stays `/c++`.
+      if x.rawPath.IndexOf '%' < 0 then x.rawPath
+      else System.Uri.UnescapeDataString x.rawPath
 
     member x.method = HttpMethod.parse x.rawMethod
 
     member x.host =
-      let indexOfColon = x.rawHost.LastIndexOf(':')
-      if indexOfColon = -1 then
-        x.rawHost
+      // An IPv6 literal is bracketed and full of colons (`[::1]:8080`): the
+      // port, if any, follows the closing bracket.
+      if x.rawHost.StartsWith '[' then
+        match x.rawHost.IndexOf ']' with
+        | -1 -> x.rawHost
+        | close -> x.rawHost.Substring(0, close + 1)
       else
-        x.rawHost.Substring(0, indexOfColon)
+        let indexOfColon = x.rawHost.LastIndexOf(':')
+        if indexOfColon = -1 then
+          x.rawHost
+        else
+          x.rawHost.Substring(0, indexOfColon)
 
   [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
   module HttpRequest =
