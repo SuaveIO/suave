@@ -154,10 +154,26 @@ module Cookie =
         relativeExpiry = relativeExpiry
         secure         = secure }
 
+  /// How long the sealed value of a cookie with `CookieLife.Session` stays
+  /// valid after it was last written. Browser-session cookies have no expiry
+  /// of their own, so without this a copied value would work for ever. Every
+  /// request through `cookieState` (and so `authenticate` and `stateful`)
+  /// writes the cookie again, so this is an idle timeout. Defaults to 1 day.
+  let mutable sessionLifetime = TimeSpan.FromDays 1.
+
+  /// When a value sealed now for `relativeExpiry` stops opening.
+  let private sealedExpiry (relativeExpiry : CookieLife) =
+    match relativeExpiry with
+    | Session -> Globals.utcNow().Add sessionLifetime
+    | MaxAge ts -> Globals.utcNow().Add ts
+
+  /// The cookie's value is sealed (`Crypto.seal`) for the cookie's name with
+  /// keys derived from `serverKey`, and expires with the cookie: a value
+  /// copied from another cookie, or kept after it expired, does not open.
   let generateCookies serverKey cookieName relativeExpiry secure plainData =
     let enc, _ = Bytes.cookieEncoding
 
-    match Crypto.secretbox serverKey plainData with
+    match Crypto.seal serverKey cookieName (Some (sealedExpiry relativeExpiry)) plainData with
     | Choice1Of2 cookieData ->
       let encodedData = enc cookieData
       { HttpCookie.createKV cookieName encodedData
@@ -183,7 +199,7 @@ module Cookie =
         Choice2Of2 (DecryptionError (Crypto.AlteredOrCorruptMessage "the cookie value is not valid cookie encoding"))
       | Some cipherData ->
         cipherData
-        |> Crypto.secretboxOpen key
+        |> Crypto.unseal key cookieName (Globals.utcNow())
         |> Choice.mapSnd DecryptionError
         |> Choice.map (fun plainText -> cookie, plainText)
 
@@ -226,13 +242,11 @@ module Cookie =
           >=> Writers.setUserData csctx.userStateKey plainText
 
       match readCookies csctx.serverKey csctx.cookieName ctx.request.cookies with
-      | Choice1Of2 (httpCookie, plainText) ->
-        // The cookie was parsed from the request, and clients never send the
-        // Secure flag back; take it from the state instead of silently
-        // downgrading the refreshed cookie.
-        refreshCookies csctx.relativeExpiry { httpCookie with secure = csctx.secure }
-          >=> Writers.setUserData csctx.userStateKey plainText
-          >=> fSuccess
+      | Choice1Of2 (_, plainText) ->
+        // Sealed again rather than only re-sent, so the expiry inside the
+        // value slides with the cookie's (and the Secure flag comes from the
+        // state: clients never send it back).
+        setCookies plainText >=> fSuccess
 
       | Choice2Of2 (NoCookieFound _) ->
         match noCookie () with

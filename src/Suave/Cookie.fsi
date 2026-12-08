@@ -24,6 +24,11 @@ module Cookie =
     /// you've specified the server key in your configuration, you won't.
     | DecryptionError of error:Crypto.SecretboxDecryptionError
 
+  /// How long the sealed value of a `CookieLife.Session` cookie stays valid
+  /// after it was last written (sliding, as each request through
+  /// `cookieState` writes it again). Defaults to 1 day.
+  val mutable sessionLifetime : TimeSpan
+
   /// Parse the cookie's name and data in the string into a dictionary.
   val parseCookies : cookieString:string -> HttpCookie list
 
@@ -65,7 +70,9 @@ module Cookie =
                -> secure:bool -> CookiesState
 
   /// Generate one server-side cookie, and another client-side cookie with
-  /// name "${server-side-name}-client"
+  /// name "${server-side-name}-client". The server-side cookie's value is
+  /// sealed (`Crypto.seal`) for its name and expires with it: `MaxAge` from
+  /// now, `Session` after `sessionLifetime`.
   val generateCookies : serverKey:ServerKey
                       -> cookieName:string
                       -> relativeExpiry:CookieLife
@@ -80,7 +87,9 @@ module Cookie =
                   -> cookies:Map<string, HttpCookie>
                   -> Choice<HttpCookie * byte [], CookieError>
 
-  /// Bumps the expiry dates for all the cookies.
+  /// Bumps the expiry dates for all the cookies. The value is re-sent as is,
+  /// so the expiry sealed inside it is not extended; `cookieState` and
+  /// `updateCookies` seal it again.
   val refreshCookies : expiry:CookieLife
                      -> cookie:HttpCookie
                      -> WebPart

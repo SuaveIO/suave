@@ -629,3 +629,79 @@ let cookiesAndCompression cfg =
       Expect.stringContains (head response) "content-encoding: br" "its own encoding"
       Expect.isFalse ((head response).Contains "content-encoding: gzip") "not gzipped on top"
   ]
+
+[<Tests>]
+let cookieSealing (cfg : SuaveConfig) =
+  let key = Crypto.generateStdKey ()
+  let now = DateTimeOffset.UtcNow
+  let msg = Text.Encoding.UTF8.GetBytes "session data"
+  let sealed purpose expires =
+    match Crypto.seal key purpose expires msg with
+    | Choice1Of2 s -> s
+    | Choice2Of2 e -> failtestf "seal failed: %A" e
+  let isAltered = function Choice2Of2 (Crypto.AlteredOrCorruptMessage _) -> true | _ -> false
+
+  testList "cookie sealing" [
+    testCase "sealed data opens with the same key and purpose" <| fun _ ->
+      match Crypto.unseal key "auth" now (sealed "auth" (Some (now.AddHours 1.))) with
+      | Choice1Of2 plain -> Expect.equal plain msg "round trip"
+      | Choice2Of2 e -> failtestf "unseal failed: %A" e
+
+    testCase "sealed data does not open for another purpose" <| fun _ ->
+      Expect.isTrue (isAltered (Crypto.unseal key "st" now (sealed "auth" None))) "auth value as st"
+
+    testCase "sealed data does not open with another key" <| fun _ ->
+      Expect.isTrue (isAltered (Crypto.unseal (Crypto.generateStdKey ()) "auth" now (sealed "auth" None))) "other key"
+
+    testCase "sealed data does not open once expired" <| fun _ ->
+      match Crypto.unseal key "auth" now (sealed "auth" (Some (now.AddSeconds -1.))) with
+      | Choice2Of2 (Crypto.ExpiredMessage _) -> ()
+      | other -> failtestf "expected ExpiredMessage, got %A" other
+
+    testCase "altered sealed data does not open" <| fun _ ->
+      let s = sealed "auth" None
+      s.[20] <- s.[20] ^^^ 1uy
+      Expect.isTrue (isAltered (Crypto.unseal key "auth" now s)) "one bit flipped"
+
+    testCase "the old secretbox format does not open" <| fun _ ->
+      match Crypto.secretbox key msg with
+      | Choice1Of2 old -> Expect.isTrue (isAltered (Crypto.unseal key "auth" now old)) "legacy cookie refused"
+      | Choice2Of2 e -> failtestf "secretbox failed: %A" e
+
+    testCase "a cookie's value does not open under another cookie name" <| fun _ ->
+      let auth, _ = Cookie.generateCookies key "auth" (Cookie.MaxAge (TimeSpan.FromHours 1.)) false msg
+      let copied = Map.ofList [ "st", { auth with name = "st" } ]
+      match Cookie.readCookies key "st" copied with
+      | Choice2Of2 (Cookie.DecryptionError _) -> ()
+      | other -> failtestf "expected a decryption error, got %A" other
+
+    testCase "an expired cookie does not open" <| fun _ ->
+      let auth, _ = Cookie.generateCookies key "auth" (Cookie.MaxAge (TimeSpan.FromSeconds -1.)) false msg
+      match Cookie.readCookies key "auth" (Map.ofList [ "auth", auth ]) with
+      | Choice2Of2 (Cookie.DecryptionError (Crypto.ExpiredMessage _)) -> ()
+      | other -> failtestf "expected ExpiredMessage, got %A" other
+
+    testCase "an authenticated request re-seals its cookie" <| fun _ ->
+      let data = Text.Encoding.UTF8.GetBytes "sessionid\n127.0.0.1\nagent"
+      let auth, _ = Cookie.generateCookies cfg.serverKey "auth" Cookie.Session false data
+      let app = Authentication.authenticateWithLogin Cookie.Session "/login" (OK "in")
+      let ctx = runWith cfg app
+      let response =
+        withContext (fun _ ->
+          let binding = SuaveConfig.firstBinding cfg
+          use client = new TcpClient(string binding.socketBinding.ip, int binding.socketBinding.port)
+          client.ReceiveTimeout <- 5000
+          use stream = client.GetStream()
+          let request = sprintf "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: auth=%s\r\nConnection: close\r\n\r\n" auth.value
+          let bytes = ASCII.bytes request
+          stream.Write(bytes, 0, bytes.Length)
+          use reader = new StreamReader(stream)
+          reader.ReadToEnd()) ctx
+      Expect.stringStarts response "HTTP/1.1 200 " "authenticated"
+      let setAuth =
+        response.Split("\r\n")
+        |> Array.tryFind (fun l -> l.StartsWith("Set-Cookie: auth=", StringComparison.OrdinalIgnoreCase))
+      match setAuth with
+      | Some line -> Expect.isFalse (line.Contains auth.value) "a newly sealed value, not the same one"
+      | None -> failtest "the cookie should be written again"
+  ]
