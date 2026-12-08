@@ -154,6 +154,7 @@ let app =
         <li>No preset sends HSTS <code>preload</code>. Preloading hard-codes HTTPS for the domain and <em>all</em> its subdomains into browsers, and getting a domain off the list takes months. Opt in with <code>withHSTS 31536000 true true</code> once every subdomain serves HTTPS.</li>
         <li><code>strictConfig</code> sends <code>Cache-Control: no-store</code>. This keeps sensitive pages out of caches, but also stops caching of static assets and the back/forward cache. Apply it to sensitive routes only, or override it with <code>withSecureCache</code> or <code>{ strictConfig with cacheControl = None }</code>.</li>
       </ul>
+      <p>When assessing a deployed application, verify the effective CSP, HSTS, anti-framing, and other response headers rather than relying only on the configured values. See this <a href="https://en.hackita.it/articoli/security-headers/">HTTP security headers testing guide</a> for practical checks and common misconfigurations.</p>
 
       <h2>Basic Authentication</h2>
       <p>Implement basic HTTP authentication:</p>
