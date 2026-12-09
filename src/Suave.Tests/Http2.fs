@@ -2265,6 +2265,13 @@ type private H2RawClient(port: int) =
   member x.ResetOn (streamId: int) =
     x.ReadUntil (fun (t, _, sid, p) -> if t = 3uy && sid = streamId then Some (errorCode p 0) else None)
 
+  /// The increment of the next WINDOW_UPDATE on `streamId`.
+  member x.WindowUpdateOn (streamId: int) =
+    x.ReadUntil (fun (t, _, sid, p) ->
+      if t = 8uy && sid = streamId then
+        Some (((int p.[0] &&& 0x7f) <<< 24) ||| (int p.[1] <<< 16) ||| (int p.[2] <<< 8) ||| int p.[3])
+      else None)
+
   /// The error code of the GOAWAY the server sends.
   member x.GoAway () =
     x.ReadUntil (fun (t, _, _, p) -> if t = 7uy then Some (errorCode p 4) else None)
@@ -2402,6 +2409,35 @@ let http2HardeningTests (_ : SuaveConfig) =
         c.Send 1uy 0uy 1 block
         for _ in 0 .. 20 do c.Send 9uy 0uy 1 [||]
         Expect.equal (c.GoAway()) (Some enhanceYourCalm) "GOAWAY(ENHANCE_YOUR_CALM)")
+
+    testCase "padding counts against the receive windows and is given back" <| fun _ ->
+      withServer 1000000 100 200 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "POST" "/" [] false
+        // Two full-size PADDED frames: 1 Pad Length octet, 16128 octets of
+        // data, 255 of padding. All 16384 octets of each count (RFC 9113
+        // §6.9.1), so the windows are down to half after the second.
+        let padded = Array.concat [ [| 255uy |]; Array.zeroCreate 16128; Array.zeroCreate 255 ]
+        c.Send 0uy 0x8uy 1 padded
+        c.Send 0uy 0x8uy 1 padded
+        Expect.equal (c.WindowUpdateOn 0) (Some 32768) "connection window credited in full"
+        Expect.equal (c.WindowUpdateOn 1) (Some 32768) "stream window credited in full"
+        c.Send 0uy 1uy 1 [||]
+        Expect.equal (c.StatusOn 1) (Some "200") "request served")
+
+    testCase "DATA the server discards still gives back the connection window" <| fun _ ->
+      withServer 10 100 200 1000 ok (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "POST" "/" [] false
+        // The first frame is over maxContentLength (413), the second arrives
+        // after the refusal; both are dropped but both used the window.
+        c.Send 0uy 0uy 1 (Array.zeroCreate 16384)
+        c.Send 0uy 0uy 1 (Array.zeroCreate 16384)
+        Expect.equal (c.WindowUpdateOn 0) (Some 32768) "connection window credited for both frames"
+        c.Request 3 "GET" "/" [] true
+        Expect.equal (c.StatusOn 3) (Some "200") "connection still usable")
 
     testCase "a request header value with CR LF is malformed" <| fun _ ->
       withServer 1000 100 200 1000 ok (fun port ->
