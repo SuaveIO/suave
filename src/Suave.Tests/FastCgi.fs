@@ -381,9 +381,26 @@ let private pidOf (client : HttpClient) (url : string) =
   Expect.stringStarts body "pid=" "answered by a worker"
   int (body.Substring 4)
 
-let private exited (pid : int) =
-  try (Diagnostics.Process.GetProcessById pid).WaitForExit 5000
+let private exited' (timeoutMs : int) (pid : int) =
+  try (Diagnostics.Process.GetProcessById pid).WaitForExit timeoutMs
   with :? ArgumentException -> true
+
+let private exited (pid : int) = exited' 5000 pid
+
+/// Run as a server process that starts two fake workers, asks each for its
+/// process id, writes them to `file` and waits to be killed:
+/// `dotnet Suave.Tests.dll --fake-fastcgi-host <file>`.
+let runFakeHost (file : string) =
+  let pool = spawn (fakeWorkers 2)
+  let port = freePort ()
+  let cfg = { defaultConfig with bindings = [ HttpBinding.createSimple HTTP "127.0.0.1" port ] }
+  let ctx = runWith cfg (fastCgi pool documentRoot.Value)
+  use client = new HttpClient()
+  let pids = [ for _ in 1 .. 6 -> pidOf client (sprintf "http://127.0.0.1:%d" port) ] |> List.distinct
+  File.WriteAllText(file, String.Join(" ", pids))
+  ignore ctx
+  Thread.Sleep Timeout.Infinite
+  0
 
 [<Tests>]
 let fastCgiSpawnTests (_ : SuaveConfig) =
@@ -420,14 +437,37 @@ let fastCgiSpawnTests (_ : SuaveConfig) =
       use pool = spawn (fakeWorkers 2)
       Expect.equal pool.ProcessIds.Length 2 "two workers"
       withPool pool (fun client url ->
-        let pids = [ for _ in 1 .. 6 -> pidOf client url ] |> List.distinct |> List.sort
-        Expect.equal pids (List.sort pool.ProcessIds) "both workers answered")
+        let pids = [ for _ in 1 .. 6 -> pidOf client url ] |> List.distinct
+        Expect.equal pids.Length 2 "both workers answered")
 
     testCase "disposing the pool stops its workers" <| fun _ ->
       let pool = spawn (fakeWorkers 2)
-      let pids = pool.ProcessIds
+      // The ids the workers report themselves: outside Windows, ProcessIds
+      // are those of the shells that run them.
+      let mutable workerPids = []
+      withPool pool (fun client url -> workerPids <- [ for _ in 1 .. 6 -> pidOf client url ] |> List.distinct)
+      let poolPids = pool.ProcessIds
       (pool :> IDisposable).Dispose()
-      for pid in pids do Expect.isTrue (exited pid) "worker stopped"
+      for pid in workerPids @ poolPids do Expect.isTrue (exited pid) "worker stopped"
+
+    testCase "workers stop when the server process is killed" <| fun _ ->
+      let file = Path.GetTempFileName()
+      let host =
+        Diagnostics.Process.Start(
+          Diagnostics.ProcessStartInfo("dotnet", [ typeof<AppRequest>.Assembly.Location; "--fake-fastcgi-host"; file ],
+                                       UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true))
+      try
+        let deadline = DateTime.UtcNow.AddSeconds 60.
+        while (FileInfo file).Length = 0L && DateTime.UtcNow < deadline do Thread.Sleep 100
+        let workerPids = (File.ReadAllText file).Split(' ', StringSplitOptions.RemoveEmptyEntries) |> Array.map int
+        Expect.equal workerPids.Length 2 "the host started two workers"
+        for pid in workerPids do Expect.isFalse (exited' 0 pid) "worker running"
+        // Kill only the host, as a crash or `kill -9` would.
+        host.Kill false
+        for pid in workerPids do Expect.isTrue (exited' 10000 pid) "worker stopped with the host"
+      finally
+        try host.Kill true with _ -> ()
+        File.Delete file
 
     testCase "spawn fails when a worker never listens" <| fun _ ->
       let options = { fastCgiProcessOptions "dotnet" with arguments = [ "--version" ]; listenArguments = (fun _ -> []); workers = 1 }

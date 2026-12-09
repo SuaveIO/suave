@@ -575,6 +575,98 @@ type internal LeasedStream(inner : Stream, release : unit -> unit) =
       release ()
     base.Dispose disposing
 
+/// Windows job objects: processes assigned to a job with
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE are killed when its last handle closes,
+/// which the OS does when the process holding it exits, however it exits.
+module internal WindowsJob =
+  open System.Runtime.InteropServices
+
+  [<Struct; StructLayout(LayoutKind.Sequential)>]
+  type BasicLimitInformation =
+    val mutable PerProcessUserTimeLimit : int64
+    val mutable PerJobUserTimeLimit : int64
+    val mutable LimitFlags : uint32
+    val mutable MinimumWorkingSetSize : unativeint
+    val mutable MaximumWorkingSetSize : unativeint
+    val mutable ActiveProcessLimit : uint32
+    val mutable Affinity : unativeint
+    val mutable PriorityClass : uint32
+    val mutable SchedulingClass : uint32
+
+  [<Struct; StructLayout(LayoutKind.Sequential)>]
+  type IoCounters =
+    val mutable ReadOperationCount : uint64
+    val mutable WriteOperationCount : uint64
+    val mutable OtherOperationCount : uint64
+    val mutable ReadTransferCount : uint64
+    val mutable WriteTransferCount : uint64
+    val mutable OtherTransferCount : uint64
+
+  [<Struct; StructLayout(LayoutKind.Sequential)>]
+  type ExtendedLimitInformation =
+    val mutable BasicLimitInformation : BasicLimitInformation
+    val mutable IoInfo : IoCounters
+    val mutable ProcessMemoryLimit : unativeint
+    val mutable JobMemoryLimit : unativeint
+    val mutable PeakProcessMemoryUsed : unativeint
+    val mutable PeakJobMemoryUsed : unativeint
+
+  let [<Literal>] private JobObjectExtendedLimitInformation = 9
+  let [<Literal>] private KillOnJobClose = 0x2000u
+
+  [<DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)>]
+  extern nativeint private CreateJobObjectW(nativeint attributes, string name)
+
+  [<DllImport("kernel32.dll", SetLastError = true)>]
+  extern bool private SetInformationJobObject(nativeint job, int infoClass, nativeint info, uint32 length)
+
+  [<DllImport("kernel32.dll", SetLastError = true)>]
+  extern bool private AssignProcessToJobObject(nativeint job, nativeint proc)
+
+  [<DllImport("kernel32.dll", SetLastError = true)>]
+  extern bool private CloseHandle(nativeint handle)
+
+  /// A job that kills its processes when its handle is closed.
+  let create () =
+    let job = CreateJobObjectW(0n, null)
+    if job = 0n then raise (ComponentModel.Win32Exception())
+    let mutable info = ExtendedLimitInformation()
+    let mutable basic = info.BasicLimitInformation
+    basic.LimitFlags <- KillOnJobClose
+    info.BasicLimitInformation <- basic
+    let size = Marshal.SizeOf<ExtendedLimitInformation>()
+    let buffer = Marshal.AllocHGlobal size
+    try
+      Marshal.StructureToPtr(info, buffer, false)
+      if not (SetInformationJobObject(job, JobObjectExtendedLimitInformation, buffer, uint32 size)) then
+        let error = ComponentModel.Win32Exception()
+        CloseHandle job |> ignore
+        raise error
+    finally
+      Marshal.FreeHGlobal buffer
+    job
+
+  let assign (job : nativeint) (proc : Diagnostics.Process) =
+    if not (AssignProcessToJobObject(job, proc.Handle)) then raise (ComponentModel.Win32Exception())
+
+  let close (job : nativeint) = CloseHandle job |> ignore
+
+/// How a worker is started outside Windows: the command (`"$@"`) runs under
+/// `sh`, which also waits for its own standard input, a pipe from Suave, to
+/// reach end-of-file. That happens when Suave's process exits, however it
+/// exits, and the worker is then killed. The shell itself exits when the
+/// worker does, with its status.
+let private unixWrapper = """exec 3<&0 0</dev/null
+"$@" 3<&- &
+child=$!
+(while read -r _ <&3; do :; done; kill "$child" 2>/dev/null) &
+watcher=$!
+wait "$child"
+status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"
+"""
+
 /// One worker process of a `FastCgiPool`.
 type internal Worker =
   { /// Where it listens; None while it is (re)starting.
@@ -598,15 +690,23 @@ type internal Worker =
 /// has served `maxRequests` is replaced once it is idle. Dispose it to stop
 /// the workers.
 ///
-/// The workers are not tied to Suave's process: if it is killed, stop them
-/// yourself (a process manager or container that owns the whole group does
-/// this for you).
+/// The workers stop when Suave's process exits, even when it is killed: on
+/// Windows they run in a job object that closes with Suave, and elsewhere a
+/// small `sh` wrapper kills a worker once Suave's end of a pipe to it closes.
 type FastCgiPool internal (options : FastCgiProcessOptions) =
   inherit EndPoint()
   let workers =
     Array.init options.workers (fun _ ->
       { endpoint = None; proc = null; active = 0; requests = 0; retiring = false; backoff = TimeSpan.FromMilliseconds 100. })
   let gate = obj ()
+  // On Windows the workers run in a job that dies with Suave's process.
+  let job =
+    if OperatingSystem.IsWindows() then
+      try Some (WindowsJob.create ())
+      with ex ->
+        (try options.onOutput (sprintf "Could not create a job object; FastCGI workers will outlive a killed server: %s" ex.Message) with _ -> ())
+        None
+    else None
   let mutable disposed = false
   let mutable next = 0
 
@@ -636,8 +736,15 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
   let rec start (w : Worker) =
     let port = freePort ()
     let endpoint = IPEndPoint(IPAddress.Loopback, port)
-    let psi = Diagnostics.ProcessStartInfo(options.executable)
-    for arg in options.arguments @ options.listenArguments (sprintf "127.0.0.1:%d" port) do
+    let args = options.arguments @ options.listenArguments (sprintf "127.0.0.1:%d" port)
+    let psi =
+      if OperatingSystem.IsWindows() then
+        Diagnostics.ProcessStartInfo(options.executable)
+      else
+        let psi = Diagnostics.ProcessStartInfo("/bin/sh")
+        for arg in [ "-c"; unixWrapper; "sh"; options.executable ] do psi.ArgumentList.Add arg
+        psi
+    for arg in args do
       psi.ArgumentList.Add arg
     for (name, value) in options.environment do
       psi.Environment.[name] <- value
@@ -654,6 +761,11 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
     let started = DateTime.UtcNow
     proc.Exited.Add(fun _ -> exited w proc started)
     proc.Start() |> ignore
+    match job with
+    | Some job ->
+      try WindowsJob.assign job proc
+      with ex -> (try options.onOutput (sprintf "Could not add a FastCGI worker to the job object: %s" ex.Message) with _ -> ())
+    | None -> ()
     proc.BeginOutputReadLine()
     proc.BeginErrorReadLine()
     let stillWanted = lock gate (fun () -> if disposed then false else (w.proc <- proc; true))
@@ -663,7 +775,8 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
     else
       let deadline = DateTime.UtcNow + options.startTimeout
       let mutable ready = false
-      while not ready && DateTime.UtcNow < deadline && not proc.HasExited do
+      // The exit handler disposes the process, so HasExited can throw.
+      while not ready && DateTime.UtcNow < deadline && not (try proc.HasExited with _ -> true) do
         if isListening endpoint then ready <- true else Thread.Sleep 50
       if ready then
         lock gate (fun () ->
@@ -691,6 +804,9 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
               if DateTime.UtcNow - started < TimeSpan.FromSeconds 2. then grow w.backoff
               else TimeSpan.FromMilliseconds 100.
             Some w.backoff)
+    // Release its handle and pipes; a long-running server replaces workers
+    // many times.
+    try proc.Dispose() with _ -> ()
     delay |> Option.iter (restartAfter w)
 
   /// Start `w` again after `delay`; when the process cannot even be started,
@@ -804,6 +920,7 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
       for proc in procs do
         kill proc
         try proc.WaitForExit 5000 |> ignore with _ -> ()
+      job |> Option.iter WindowsJob.close
 
 /// Start the FastCGI worker processes `options` describes and wait until
 /// they listen; use the result as the endpoint of `fastCgi`, and dispose it

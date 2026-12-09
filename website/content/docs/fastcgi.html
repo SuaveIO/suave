@@ -108,7 +108,7 @@ startWebServer defaultConfig (choose [ FastCgi.fastCgi php root; Files.browse ro
           <li>A worker that exits is restarted, after a growing delay (up to 5 seconds) while it keeps exiting right after starting.</li>
           <li>After <code>maxRequests</code> requests (500) a worker gets no new ones and is restarted once its last request finishes, which contains memory leaks in the application without cutting off a request. php-cgi's own recycling (<code>PHP_FCGI_MAX_REQUESTS</code>) is turned off, because a request that arrives as php-cgi exits on its own is lost.</li>
           <li><code>onOutput</code> receives what the workers write to their output and error streams; <code>environment</code>, <code>workingDirectory</code> and <code>arguments</code> configure them, and <code>listenArguments</code> says how to tell another FastCGI application where to listen (php-cgi's is <code>-b 127.0.0.1:port</code>).</li>
-          <li>Dispose the pool to stop the workers. They are separate processes: if Suave's process is killed outright, they keep running, so run Suave under a service manager or in a container that stops the whole group.</li>
+          <li>Dispose the pool to stop the workers. They also stop when Suave's process exits without disposing it, even when it is killed: on Windows they run in a job object that the system closes with Suave's process, and elsewhere each runs under a small <code>sh</code> wrapper that kills it once Suave's end of a pipe to it closes.</li>
         </ul>
 
         <h2>Which script runs</h2>
