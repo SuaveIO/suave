@@ -2352,15 +2352,20 @@ let http2HardeningTests (_ : SuaveConfig) =
 
     testCase "reset streams still count against maxConcurrentStreams while their handler runs" <| fun _ ->
       use release = new Threading.ManualResetEventSlim(false)
+      use running = new Threading.CountdownEvent(2)
+      // Blocks without looking at its cancellation token, so a reset cannot
+      // stop it.
       let blocking : WebPart = fun ctx -> async {
+        running.Signal() |> ignore
         release.Wait(TimeSpan.FromSeconds 10.) |> ignore
         return! ok ctx }
       withServer 1000 2 200 1000 blocking (fun port ->
         use c = new H2RawClient(port)
         c.Send 4uy 0uy 0 [||]
         c.Request 1 "GET" "/" [] true
-        c.RstStream 1
         c.Request 3 "GET" "/" [] true
+        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "both handlers running"
+        c.RstStream 1
         c.RstStream 3
         c.Request 5 "GET" "/" [] true
         let refused = c.ResetOn 5
@@ -2438,6 +2443,42 @@ let http2HardeningTests (_ : SuaveConfig) =
         Expect.equal (c.WindowUpdateOn 0) (Some 32768) "connection window credited for both frames"
         c.Request 3 "GET" "/" [] true
         Expect.equal (c.StatusOn 3) (Some "200") "connection still usable")
+
+    testCase "a handler is cancelled when the client resets its stream" <| fun _ ->
+      use started = new Threading.ManualResetEventSlim(false)
+      use cancelled = new Threading.ManualResetEventSlim(false)
+      let app : WebPart = fun ctx ->
+        if ctx.request.path = "/slow" then async {
+          use! _ = Async.OnCancel(fun () -> cancelled.Set())
+          started.Set()
+          do! Async.Sleep 10000
+          return! ok ctx }
+        else ok ctx
+      withServer 1000 100 200 1000 app (fun port ->
+        use c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "GET" "/slow" [] true
+        Expect.isTrue (started.Wait(TimeSpan.FromSeconds 5.)) "handler started"
+        c.RstStream 1
+        Expect.isTrue (cancelled.Wait(TimeSpan.FromSeconds 5.)) "handler cancelled"
+        c.Request 3 "GET" "/" [] true
+        Expect.equal (c.StatusOn 3) (Some "200") "connection still usable")
+
+    testCase "running handlers are cancelled when the connection closes" <| fun _ ->
+      use started = new Threading.ManualResetEventSlim(false)
+      use cancelled = new Threading.ManualResetEventSlim(false)
+      let app : WebPart = fun ctx -> async {
+        use! _ = Async.OnCancel(fun () -> cancelled.Set())
+        started.Set()
+        do! Async.Sleep 10000
+        return! ok ctx }
+      withServer 1000 100 200 1000 app (fun port ->
+        let c = new H2RawClient(port)
+        c.Send 4uy 0uy 0 [||]
+        c.Request 1 "GET" "/" [] true
+        Expect.isTrue (started.Wait(TimeSpan.FromSeconds 5.)) "handler started"
+        (c :> IDisposable).Dispose()
+        Expect.isTrue (cancelled.Wait(TimeSpan.FromSeconds 5.)) "handler cancelled")
 
     testCase "a request header value with CR LF is malformed" <| fun _ ->
       withServer 1000 100 200 1000 ok (fun port ->
