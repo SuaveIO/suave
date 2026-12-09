@@ -2091,6 +2091,20 @@ module Http2 =
       signalWindowUpdate ()
     }
 
+    /// Once a receive window (stream 0 is the connection) is down to half its
+    /// initial size, give the client back everything it has used of it with
+    /// one WINDOW_UPDATE. Batching keeps a stream of small DATA frames from
+    /// costing two WINDOW_UPDATE frames each, and the client is never left
+    /// with less than half a window.
+    member private x.replenishInboundWindow (streamId: int32) (window: FlowControlWindow) (initial: int32) = async {
+      let used = initial - window.available
+      if used > 0 && used >= initial / 2 then
+        increment window used |> ignore
+        do! x.writeFrameSerialized(
+              { flags = 0uy; streamIdentifier = streamId; padding = None },
+              WindowUpdate used)
+    }
+
     /// Answer a request whose body is larger than `maxContentLength` with 413
     /// and reset the stream (NO_ERROR: the response is complete, the client
     /// should stop sending, RFC 9113 §8.1). The request is never dispatched.
@@ -2437,27 +2451,31 @@ module Http2 =
           if header.streamIdentifier = 0 then
             do! x.sendGoAwayAndStop ProtocolError
           else
-            // Inbound flow control: consume window for the full payload
-            // length (incl. padding). For simplicity we just decrement here;
-            // we will replenish via WINDOW_UPDATE when the body is dispatched.
+            // Inbound flow control (RFC 9113 §6.9.1): the whole frame payload
+            // counts, the Pad Length octet and the padding included. A client
+            // that sends more than either window allows breaks the protocol:
+            // over the connection window it is a connection error, over a
+            // stream's window a stream error, both FLOW_CONTROL_ERROR. The
+            // connection window is replenished whatever happens to the frame
+            // (even discarded data used it up); the body cap, not the
+            // window, bounds what we buffer.
+            let flowLength = header.length
+            if not (tryConsume connectionInboundWindow flowLength) then
+              do! x.sendGoAwayAndStop FlowControlError
+            else
+            do! x.replenishInboundWindow 0 connectionInboundWindow defaultSetting.initialWindowSize
             match streams.TryGetValue header.streamIdentifier with
             | false, _ ->
-              // A stream that is closed (and pruned): the data is discarded,
-              // but it still counted against the connection window.
-              if bytes.Length > 0 then
-                do! x.writeFrameSerialized(
-                      { flags = 0uy; streamIdentifier = 0; padding = None },
-                      WindowUpdate bytes.Length)
+              // A stream that is closed (and pruned): the data is discarded.
               do! x.resetStream header.streamIdentifier StreamClosed
             | true, stream ->
               let evt = if endStream then RecvData true else RecvData false
               if stream.dispatched && not stream.endStreamReceived then
-                // Already refused (413): discard what the client still had in
-                // flight, giving back its share of the connection window.
-                if bytes.Length > 0 then
-                  do! x.writeFrameSerialized(
-                        { flags = 0uy; streamIdentifier = 0; padding = None },
-                        WindowUpdate bytes.Length)
+                // Already refused (413): discard what the client still had
+                // in flight.
+                ()
+              elif not (tryConsume stream.inboundWindow flowLength) then
+                do! x.resetStream header.streamIdentifier FlowControlError
               elif stream.bodyBuffer.Length + int64 bytes.Length > int64 facade.Runtime.maxContentLength then
                 do! x.refuseOversizedBody header.streamIdentifier stream
               else
@@ -2467,15 +2485,10 @@ module Http2 =
               | Ok newState ->
                 if bytes.Length > 0 then
                   stream.bodyBuffer.Write(bytes, 0, bytes.Length)
-                  // Replenish inbound windows so the peer can keep sending.
-                  // (For a tiny fixture we eagerly grant; production code
-                  // would track high-water marks.)
-                  do! x.writeFrameSerialized(
-                        { flags = 0uy; streamIdentifier = 0; padding = None },
-                        WindowUpdate bytes.Length)
-                  do! x.writeFrameSerialized(
-                        { flags = 0uy; streamIdentifier = header.streamIdentifier; padding = None },
-                        WindowUpdate bytes.Length)
+                // Once END_STREAM is in the client sends nothing more on the
+                // stream, so its window needs no credit.
+                if not endStream then
+                  do! x.replenishInboundWindow header.streamIdentifier stream.inboundWindow localSettings.initialWindowSize
                 if endStream then
                   stream.endStreamReceived <- true
                   x.dispatchStreamAsync header.streamIdentifier stream webPart
