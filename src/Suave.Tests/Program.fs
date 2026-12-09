@@ -6,6 +6,9 @@ open ExpectoExtensions
 
 [<EntryPoint>]
 let main args =
+  match args with
+  | [| "--fake-fastcgi-worker"; address |] -> Suave.Tests.FastCgi.runFakeWorker address
+  | _ ->
 
   let arch s = if s then "64-bit" else "32-bit"
 

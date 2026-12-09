@@ -8,6 +8,9 @@
 /// startWebServer defaultConfig (choose [ php; Files.browse "/var/www/html" ])
 /// ```
 ///
+/// The application can listen on TCP, a Unix socket or a named pipe, or
+/// `spawn` can start and supervise its processes (php-cgi, also on Windows).
+///
 /// A request whose path names no script (see `FastCgiOptions.extensions`), or
 /// a script that does not exist, is left to the next WebPart, so scripts and
 /// static files can be served side by side.
@@ -17,6 +20,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Net
+open System.IO.Pipes
 open System.Net.Sockets
 open System.Text
 open System.Threading
@@ -27,7 +31,8 @@ open Suave.Sockets
 /// How `fastCgiWith` runs requests. Start from `fastCgiOptions`.
 type FastCgiOptions =
   { /// Where the FastCGI application listens: an `IPEndPoint` or `DnsEndPoint`
-    /// for TCP, or a `UnixDomainSocketEndPoint`.
+    /// for TCP, a `UnixDomainSocketEndPoint`, a `NamedPipeEndPoint`, or a
+    /// `FastCgiPool` of worker processes Suave runs itself (`spawn`).
     endpoint : EndPoint
     /// The directory the scripts are in, as the FastCGI application sees it.
     /// Sent as DOCUMENT_ROOT, and SCRIPT_FILENAME is the script's path under it.
@@ -484,21 +489,369 @@ let private cgiParams (options : FastCgiOptions) (ctx : HttpContext) (scriptName
   let overridden = HashSet<string>(options.parameters |> Seq.map fst, StringComparer.Ordinal)
   (standard @ fromHeaders |> List.filter (fun (n, _) -> not (overridden.Contains n))) @ options.parameters
 
-let private connectAsync (endpoint : EndPoint) (ct : CancellationToken) =
-  task {
-    let socket =
-      match endpoint with
-      | :? UnixDomainSocketEndPoint -> new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-      | :? IPEndPoint as ip -> new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
-      | _ -> new Socket(SocketType.Stream, ProtocolType.Tcp)
-    let mutable connected = false
+// ---------------------------------------------------------------------------
+// Endpoints: besides sockets, a named pipe, or a pool of worker processes
+// Suave starts and supervises itself (`spawn`).
+// ---------------------------------------------------------------------------
+
+/// A FastCGI application listening on a named pipe: `\\.\pipe\<pipeName>`
+/// on Windows, where IIS talks to php-cgi this way. Elsewhere .NET implements
+/// named pipes with Unix domain sockets.
+type NamedPipeEndPoint(pipeName : string, serverName : string) =
+  inherit EndPoint()
+  /// A pipe on this machine.
+  new (pipeName : string) = NamedPipeEndPoint(pipeName, ".")
+  member _.PipeName = pipeName
+  member _.ServerName = serverName
+  override _.ToString() = sprintf @"\\%s\pipe\%s" serverName pipeName
+
+/// How `spawn` starts FastCGI worker processes. Start from
+/// `fastCgiProcessOptions`.
+type FastCgiProcessOptions =
+  { /// The FastCGI application to run, such as `php-cgi` (`php-cgi.exe` on
+    /// Windows): a name found on the PATH, or a full path.
+    executable : string
+    /// Arguments before the ones that say where to listen.
+    arguments : string list
+    /// The arguments that make a worker listen on the given `host:port`
+    /// address (always on 127.0.0.1). php-cgi's are `-b host:port`.
+    listenArguments : string -> string list
+    /// How many worker processes to run. A php-cgi process runs one request
+    /// at a time, so this is how many requests run at once.
+    workers : int
+    /// Restart a worker after it has served this many requests, to contain
+    /// memory leaks in the application. The worker gets no new requests once
+    /// it reaches the count and is restarted when its last one finishes, so
+    /// no request is cut off. 0 never restarts one for this.
+    maxRequests : int
+    /// Environment variables for the workers, in addition to Suave's own.
+    environment : (string * string) list
+    /// The workers' working directory; Suave's when None.
+    workingDirectory : string option
+    /// How long a worker may take to start listening.
+    startTimeout : TimeSpan
+    /// Called with each line a worker writes to its standard output or
+    /// error stream. Log here.
+    onOutput : string -> unit }
+
+/// Options for running `executable` as php-cgi is run: listening with
+/// `-b host:port`, one worker per processor (at least 2), each restarted after
+/// 500 requests, a 10 second start timeout, output ignored. PHP_FCGI_CHILDREN
+/// and PHP_FCGI_MAX_REQUESTS are set to 0, so php-cgi neither forks its own
+/// children nor exits after a number of requests: Suave does both jobs.
+let fastCgiProcessOptions (executable : string) =
+  { executable = executable
+    arguments = []
+    listenArguments = fun address -> [ "-b"; address ]
+    workers = max 2 Environment.ProcessorCount
+    maxRequests = 500
+    environment = [ "PHP_FCGI_CHILDREN", "0"; "PHP_FCGI_MAX_REQUESTS", "0" ]
+    workingDirectory = None
+    startTimeout = TimeSpan.FromSeconds 10.
+    onOutput = ignore }
+
+/// A connection that runs `release` when it is disposed.
+type internal LeasedStream(inner : Stream, release : unit -> unit) =
+  inherit Stream()
+  let released = ref 0
+  override _.CanRead = inner.CanRead
+  override _.CanWrite = inner.CanWrite
+  override _.CanSeek = false
+  override _.Read(buffer : byte[], offset : int, count : int) = inner.Read(buffer, offset, count)
+  override _.ReadAsync(buffer : byte[], offset : int, count : int, ct : CancellationToken) = inner.ReadAsync(buffer, offset, count, ct)
+  override _.ReadAsync(buffer : Memory<byte>, ct : CancellationToken) = inner.ReadAsync(buffer, ct)
+  override _.Write(buffer : byte[], offset : int, count : int) = inner.Write(buffer, offset, count)
+  override _.WriteAsync(buffer : byte[], offset : int, count : int, ct : CancellationToken) = inner.WriteAsync(buffer, offset, count, ct)
+  override _.WriteAsync(buffer : ReadOnlyMemory<byte>, ct : CancellationToken) = inner.WriteAsync(buffer, ct)
+  override _.Flush() = inner.Flush()
+  override _.FlushAsync(ct : CancellationToken) = inner.FlushAsync ct
+  override _.Length = raise (NotSupportedException())
+  override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
+  override _.Seek(_, _) = raise (NotSupportedException())
+  override _.SetLength _ = raise (NotSupportedException())
+  override _.Dispose(disposing : bool) =
+    if disposing && Interlocked.Exchange(&released.contents, 1) = 0 then
+      inner.Dispose()
+      release ()
+    base.Dispose disposing
+
+/// One worker process of a `FastCgiPool`.
+type internal Worker =
+  { /// Where it listens; None while it is (re)starting.
+    mutable endpoint : IPEndPoint option
+    mutable proc : Diagnostics.Process
+    /// Requests running on it now.
+    mutable active : int
+    /// Requests it has been given since it started.
+    mutable requests : int
+    /// True once it has reached `maxRequests`: it gets no new requests and
+    /// is restarted when idle.
+    mutable retiring : bool
+    /// The wait before restarting it after it exits, grown while it keeps
+    /// exiting soon after starting.
+    mutable backoff : TimeSpan }
+
+/// FastCGI worker processes Suave runs and supervises, created by `spawn`.
+/// Use it as the endpoint of `fastCgi` / `fastCgiOptions`: each request goes
+/// to the worker with the fewest requests running. A worker that exits is
+/// restarted (after a growing delay while it keeps failing), and one that
+/// has served `maxRequests` is replaced once it is idle. Dispose it to stop
+/// the workers.
+///
+/// The workers are not tied to Suave's process: if it is killed, stop them
+/// yourself (a process manager or container that owns the whole group does
+/// this for you).
+type FastCgiPool internal (options : FastCgiProcessOptions) =
+  inherit EndPoint()
+  let workers =
+    Array.init options.workers (fun _ ->
+      { endpoint = None; proc = null; active = 0; requests = 0; retiring = false; backoff = TimeSpan.FromMilliseconds 100. })
+  let gate = obj ()
+  let mutable disposed = false
+  let mutable next = 0
+
+  let freePort () =
+    let listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+    listener.Stop()
+    port
+
+  let isListening (endpoint : IPEndPoint) =
     try
-      do! socket.ConnectAsync(endpoint, ct)
-      if socket.ProtocolType = ProtocolType.Tcp then socket.NoDelay <- true
-      connected <- true
-      return socket
-    finally
-      if not connected then socket.Dispose()
+      use socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+      socket.Connect endpoint
+      true
+    with _ -> false
+
+  let kill (proc : Diagnostics.Process) =
+    try
+      if not proc.HasExited then proc.Kill true
+    with _ -> ()
+
+  let grow (backoff : TimeSpan) = TimeSpan.FromMilliseconds(min 5000. (backoff.TotalMilliseconds * 2.))
+
+  /// Start `w`'s process and wait until it listens. False when it does not
+  /// in time; it is then killed, and its exit schedules another try.
+  let rec start (w : Worker) =
+    let port = freePort ()
+    let endpoint = IPEndPoint(IPAddress.Loopback, port)
+    let psi = Diagnostics.ProcessStartInfo(options.executable)
+    for arg in options.arguments @ options.listenArguments (sprintf "127.0.0.1:%d" port) do
+      psi.ArgumentList.Add arg
+    for (name, value) in options.environment do
+      psi.Environment.[name] <- value
+    options.workingDirectory |> Option.iter (fun dir -> psi.WorkingDirectory <- dir)
+    psi.UseShellExecute <- false
+    psi.RedirectStandardInput <- true
+    psi.RedirectStandardOutput <- true
+    psi.RedirectStandardError <- true
+    let proc = new Diagnostics.Process(StartInfo = psi, EnableRaisingEvents = true)
+    let output (e : Diagnostics.DataReceivedEventArgs) =
+      if not (isNull e.Data) then try options.onOutput e.Data with _ -> ()
+    proc.OutputDataReceived.Add output
+    proc.ErrorDataReceived.Add output
+    let started = DateTime.UtcNow
+    proc.Exited.Add(fun _ -> exited w proc started)
+    proc.Start() |> ignore
+    proc.BeginOutputReadLine()
+    proc.BeginErrorReadLine()
+    let stillWanted = lock gate (fun () -> if disposed then false else (w.proc <- proc; true))
+    if not stillWanted then
+      kill proc
+      false
+    else
+      let deadline = DateTime.UtcNow + options.startTimeout
+      let mutable ready = false
+      while not ready && DateTime.UtcNow < deadline && not proc.HasExited do
+        if isListening endpoint then ready <- true else Thread.Sleep 50
+      if ready then
+        lock gate (fun () ->
+          if obj.ReferenceEquals(w.proc, proc) && not disposed then
+            w.endpoint <- Some endpoint
+            w.requests <- 0
+            w.retiring <- false)
+        true
+      else
+        kill proc
+        false
+
+  /// A worker's process exited: restart it, unless the pool is disposed or
+  /// the process was already replaced.
+  and exited (w : Worker) (proc : Diagnostics.Process) (started : DateTime) =
+    let delay =
+      lock gate (fun () ->
+        if not (obj.ReferenceEquals(w.proc, proc)) || disposed then None
+        else
+          w.endpoint <- None
+          if w.retiring then Some TimeSpan.Zero
+          else
+            // Back off while it keeps exiting soon after starting.
+            w.backoff <-
+              if DateTime.UtcNow - started < TimeSpan.FromSeconds 2. then grow w.backoff
+              else TimeSpan.FromMilliseconds 100.
+            Some w.backoff)
+    delay |> Option.iter (restartAfter w)
+
+  /// Start `w` again after `delay`; when the process cannot even be started,
+  /// keep trying with a growing delay.
+  and restartAfter (w : Worker) (delay : TimeSpan) =
+    Task.Run(fun () ->
+      task {
+        do! Task.Delay delay
+        if not disposed then
+          let started = try start w |> ignore; true with _ -> false
+          if not started then
+            let delay = lock gate (fun () -> w.backoff <- grow w.backoff; w.backoff)
+            restartAfter w delay
+      } :> Task) |> ignore
+
+  /// The worker with the fewest requests running, among those taking new
+  /// ones, and its address; counted as one more running request.
+  let lease () =
+    lock gate (fun () ->
+      let mutable best = None
+      for k in 0 .. workers.Length - 1 do
+        let w = workers.[(next + k) % workers.Length]
+        if w.endpoint.IsSome && not w.retiring then
+          match best with
+          | Some (b : Worker) when b.active <= w.active -> ()
+          | _ -> best <- Some w
+      next <- next + 1
+      match best with
+      | Some w ->
+        w.active <- w.active + 1
+        w.requests <- w.requests + 1
+        if options.maxRequests > 0 && w.requests >= options.maxRequests then w.retiring <- true
+        Some (w, w.endpoint.Value, w.proc)
+      | None -> None)
+
+  let release (w : Worker) (proc : Diagnostics.Process) () =
+    let retire =
+      lock gate (fun () ->
+        w.active <- w.active - 1
+        w.retiring && w.active = 0 && obj.ReferenceEquals(w.proc, proc))
+    if retire then kill proc
+
+  /// Start every worker; throws, after stopping those that did start, when
+  /// one does not start listening.
+  member internal x.Start() =
+    let starts = workers |> Array.map (fun w -> Task.Run(fun () -> start w))
+    let failure =
+      try
+        Task.WaitAll(starts |> Array.map (fun t -> t :> Task))
+        if starts |> Array.forall (fun t -> t.Result) then None
+        else Some (InvalidOperationException(sprintf "A FastCGI worker (%s) did not start listening within %O" options.executable options.startTimeout) :> exn)
+      with :? AggregateException as ae -> Some ae.InnerException
+    match failure with
+    | Some ex ->
+      (x :> IDisposable).Dispose()
+      raise ex
+    | None -> ()
+
+  /// Connect to a worker. Waits while none is taking requests (one is being
+  /// restarted), until `ct` is cancelled.
+  member internal _.ConnectAsync(ct : CancellationToken) : Task<Stream> =
+    task {
+      let mutable result : Stream = null
+      let mutable failures = 0
+      while isNull result do
+        ct.ThrowIfCancellationRequested()
+        if disposed then raise (ObjectDisposedException "FastCgiPool")
+        match lease () with
+        | None -> do! Task.Delay(50, ct)
+        | Some (w, endpoint, proc) ->
+          let socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+          let mutable connected = false
+          try
+            try
+              do! socket.ConnectAsync(endpoint, ct)
+              socket.NoDelay <- true
+              result <- new LeasedStream(new NetworkStream(socket, true), release w proc)
+              connected <- true
+            with :? SocketException when failures < workers.Length ->
+              // The worker may have just exited: stop using it until it is
+              // restarted, and try another.
+              if (try proc.HasExited with _ -> true) then
+                lock gate (fun () -> if obj.ReferenceEquals(w.proc, proc) then w.endpoint <- None)
+              else failures <- failures + 1
+          finally
+            if not connected then
+              socket.Dispose()
+              release w proc ()
+      return result
+    }
+
+  /// The workers' process ids, for monitoring.
+  member _.ProcessIds =
+    lock gate (fun () ->
+      [ for w in workers do
+          if not (isNull w.proc) then
+            match (try Some w.proc.Id with _ -> None) with
+            | Some id -> id
+            | None -> () ])
+
+  override _.ToString() = sprintf "FastCGI pool of %d %s workers" options.workers options.executable
+
+  interface IDisposable with
+    member _.Dispose() =
+      let procs =
+        lock gate (fun () ->
+          disposed <- true
+          [ for w in workers do
+              w.endpoint <- None
+              if not (isNull w.proc) then w.proc ])
+      for proc in procs do
+        kill proc
+        try proc.WaitForExit 5000 |> ignore with _ -> ()
+
+/// Start the FastCGI worker processes `options` describes and wait until
+/// they listen; use the result as the endpoint of `fastCgi`, and dispose it
+/// to stop them. Throws `ArgumentException` for invalid options, and
+/// `InvalidOperationException` (or the error starting the process) when a
+/// worker does not start.
+///
+/// ```fsharp
+/// use php = FastCgi.spawn (FastCgi.fastCgiProcessOptions "php-cgi")
+/// startWebServer defaultConfig (choose [ FastCgi.fastCgi php "/var/www/html"; Files.browse "/var/www/html" ])
+/// ```
+let spawn (options : FastCgiProcessOptions) : FastCgiPool =
+  if String.IsNullOrWhiteSpace options.executable then invalidArg (nameof options) "The executable is required"
+  if options.workers < 1 then invalidArg (nameof options) "At least one worker is required"
+  if options.maxRequests < 0 then invalidArg (nameof options) "maxRequests cannot be negative"
+  if options.startTimeout <= TimeSpan.Zero then invalidArg (nameof options) "The start timeout must be positive"
+  let pool = new FastCgiPool(options)
+  pool.Start()
+  pool
+
+let private connectAsync (endpoint : EndPoint) (ct : CancellationToken) : Task<Stream> =
+  task {
+    match endpoint with
+    | :? FastCgiPool as pool ->
+      return! pool.ConnectAsync ct
+    | :? NamedPipeEndPoint as pipe ->
+      let stream = new NamedPipeClientStream(pipe.ServerName, pipe.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous)
+      let mutable connected = false
+      try
+        do! stream.ConnectAsync ct
+        connected <- true
+        return stream :> Stream
+      finally
+        if not connected then stream.Dispose()
+    | _ ->
+      let socket =
+        match endpoint with
+        | :? UnixDomainSocketEndPoint -> new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+        | :? IPEndPoint as ip -> new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+        | _ -> new Socket(SocketType.Stream, ProtocolType.Tcp)
+      let mutable connected = false
+      try
+        do! socket.ConnectAsync(endpoint, ct)
+        if socket.ProtocolType = ProtocolType.Tcp then socket.NoDelay <- true
+        connected <- true
+        return new NetworkStream(socket, true) :> Stream
+      finally
+        if not connected then socket.Dispose()
   }
 
 let private failWith (status : HttpCode) (message : string) (ctx : HttpContext) =
@@ -508,14 +861,16 @@ let private run (options : FastCgiOptions) (ctx : HttpContext) (target : string 
   task {
     use timeout = new CancellationTokenSource(options.timeout)
     use linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct)
-    let mutable socket : Socket = null
+    let mutable connection : Stream = null
     try
       try
         let contentType, pieces = requestBody ctx.request
         let parameters = cgiParams options ctx target contentType (bodyLength pieces)
         let! connected = connectAsync options.endpoint linked.Token
-        socket <- connected
-        let stream = new NetworkStream(socket, false)
+        connection <- connected
+        let stream = connected
+        // Not disposed: that would close the connection, which the response
+        // may still need.
         let out = new BufferedStream(stream, 65536)
         do! Protocol.writeRecordAsync out Protocol.BeginRequest Protocol.beginRequestBody 0 8 linked.Token
         do! Protocol.writeBytesAsync out Protocol.Params (Protocol.encodeParams parameters) linked.Token
@@ -547,8 +902,8 @@ let private run (options : FastCgiOptions) (ctx : HttpContext) (target : string 
           let chunked = contentLength.IsNone && not bodyless
           contentLength |> Option.iter (fun n -> stdout.Limit <- n)
           // The connection now belongs to the response, which closes it.
-          let owned = socket
-          socket <- null
+          let owned = connection
+          connection <- null
           let content =
             SocketTask
               (fun (conn, _) -> task {
@@ -571,7 +926,7 @@ let private run (options : FastCgiOptions) (ctx : HttpContext) (target : string 
         else
           return! failWith HTTP_502 "Unable to run the request in the FastCGI application." ctx
     finally
-      if not (isNull socket) then socket.Dispose()
+      if not (isNull connection) then connection.Dispose()
   }
 
 /// Runs requests in the FastCGI application `options` describes. A request

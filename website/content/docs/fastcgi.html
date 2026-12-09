@@ -87,7 +87,29 @@ let root = "/var/www/html"
 let php = fastCgi (UnixDomainSocketEndPoint "/run/php/php8.3-fpm.sock") root
 
 startWebServer defaultConfig (choose [ php; Files.browse root ])</code></pre></div>
-        <p>A request whose path names a PHP script that exists under <code>root</code> runs in PHP-FPM; anything else falls through to the next WebPart, here the static files. Use an <code>IPEndPoint</code> or <code>DnsEndPoint</code> for an application that listens on TCP.</p>
+        <p>A request whose path names a PHP script that exists under <code>root</code> runs in PHP-FPM; anything else falls through to the next WebPart, here the static files.</p>
+
+        <h2>Where the application listens</h2>
+        <p>A FastCGI application is a long-running process that listens for connections; the endpoint says where:</p>
+        <ul>
+          <li><code>UnixDomainSocketEndPoint "/run/php/php8.3-fpm.sock"</code>: a Unix socket, PHP-FPM's usual setup on Linux.</li>
+          <li><code>IPEndPoint(IPAddress.Loopback, 9000)</code> or <code>DnsEndPoint("php", 9000)</code>: TCP, for an application on another port, host or container.</li>
+          <li><code>NamedPipeEndPoint "php"</code>: a named pipe, <code>\\.\pipe\php</code> on Windows.</li>
+          <li>A <code>FastCgiPool</code> from <code>spawn</code>: worker processes Suave starts itself, below.</li>
+        </ul>
+
+        <h2>Letting Suave run the workers</h2>
+        <p>Instead of running PHP-FPM as a separate service, Suave can start the FastCGI processes itself, as IIS does. This is also how to run PHP on Windows, where PHP-FPM does not exist and <code>php-cgi.exe</code> is used instead:</p>
+        <div class="code-block"><pre><code>use php = FastCgi.spawn (FastCgi.fastCgiProcessOptions "php-cgi")   // php-cgi.exe on Windows
+
+startWebServer defaultConfig (choose [ FastCgi.fastCgi php root; Files.browse root ])</code></pre></div>
+        <p><code>spawn</code> starts <code>workers</code> processes (one per processor, at least 2), each listening on its own loopback port, and waits until they all listen. Each request goes to the worker with the fewest requests running; a php-cgi process runs one request at a time, so <code>workers</code> is how many run at once.</p>
+        <ul>
+          <li>A worker that exits is restarted, after a growing delay (up to 5 seconds) while it keeps exiting right after starting.</li>
+          <li>After <code>maxRequests</code> requests (500) a worker gets no new ones and is restarted once its last request finishes, which contains memory leaks in the application without cutting off a request. php-cgi's own recycling (<code>PHP_FCGI_MAX_REQUESTS</code>) is turned off, because a request that arrives as php-cgi exits on its own is lost.</li>
+          <li><code>onOutput</code> receives what the workers write to their output and error streams; <code>environment</code>, <code>workingDirectory</code> and <code>arguments</code> configure them, and <code>listenArguments</code> says how to tell another FastCGI application where to listen (php-cgi's is <code>-b 127.0.0.1:port</code>).</li>
+          <li>Dispose the pool to stop the workers. They are separate processes: if Suave's process is killed outright, they keep running, so run Suave under a service manager or in a container that stops the whole group.</li>
+        </ul>
 
         <h2>Which script runs</h2>
         <p>By default the script is the first segment of the request path that ends in <code>.php</code>:</p>

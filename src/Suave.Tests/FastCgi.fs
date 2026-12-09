@@ -64,6 +64,28 @@ let private writeRecord (s : Stream) (recordType : byte) (content : byte[]) =
     s.Write(Array.zeroCreate padding, 0, padding)
     offset <- offset + n
 
+/// Read one request from `s` and answer it with the records `respond`
+/// returns. False when the connection closed before a whole request arrived.
+let private serveOne (s : Stream) (respond : AppRequest -> (byte * byte[]) list) =
+  try
+    let parameters = new MemoryStream()
+    let stdin = new MemoryStream()
+    let mutable stdinDone = false
+    while not stdinDone do
+      let h = readExact s 8
+      let length = (int h.[4] <<< 8) ||| int h.[5]
+      let content = readExact s (length + int h.[6])
+      match h.[1] with
+      | 4uy -> parameters.Write(content, 0, length)
+      | 5uy -> if length = 0 then stdinDone <- true else stdin.Write(content, 0, length)
+      | _ -> ()
+    let request = { parameters = decodeParams (parameters.ToArray()); stdin = stdin.ToArray() }
+    for (recordType, content) in respond request do
+      writeRecord s recordType content
+    s.Flush()
+    true
+  with _ -> false
+
 /// A FastCGI application on a loopback port: reads one request per
 /// connection and answers with the records `respond` returns.
 let private startFakeApp (respond : AppRequest -> (byte * byte[]) list) : int * CancellationTokenSource =
@@ -72,25 +94,8 @@ let private startFakeApp (respond : AppRequest -> (byte * byte[]) list) : int * 
   listener.Start()
   let port = (listener.LocalEndpoint :?> IPEndPoint).Port
   let handle (client : TcpClient) =
-    try
-      use client = client
-      use s = client.GetStream()
-      let parameters = new MemoryStream()
-      let stdin = new MemoryStream()
-      let mutable stdinDone = false
-      while not stdinDone do
-        let h = readExact s 8
-        let length = (int h.[4] <<< 8) ||| int h.[5]
-        let content = readExact s (length + int h.[6])
-        match h.[1] with
-        | 4uy -> parameters.Write(content, 0, length)
-        | 5uy -> if length = 0 then stdinDone <- true else stdin.Write(content, 0, length)
-        | _ -> ()
-      let request = { parameters = decodeParams (parameters.ToArray()); stdin = stdin.ToArray() }
-      for (recordType, content) in respond request do
-        writeRecord s recordType content
-      s.Flush()
-    with _ -> ()
+    use client = client
+    serveOne (client.GetStream()) respond |> ignore
   let loop () : Task =
     task {
       try
@@ -103,9 +108,40 @@ let private startFakeApp (respond : AppRequest -> (byte * byte[]) list) : int * 
   Task.Run(Func<Task>(loop)) |> ignore
   port, cts
 
+/// The same application on a named pipe.
+let private startFakePipeApp (respond : AppRequest -> (byte * byte[]) list) : string * CancellationTokenSource =
+  let name = "suave-fastcgi-" + Guid.NewGuid().ToString("N")
+  let cts = new CancellationTokenSource()
+  let loop () : Task =
+    task {
+      try
+        while not cts.IsCancellationRequested do
+          let server = new Pipes.NamedPipeServerStream(name, Pipes.PipeDirection.InOut, Pipes.NamedPipeServerStream.MaxAllowedServerInstances, Pipes.PipeTransmissionMode.Byte, Pipes.PipeOptions.Asynchronous)
+          do! server.WaitForConnectionAsync cts.Token
+          Task.Run(fun () -> (use server = server in serveOne server respond |> ignore)) |> ignore
+      with _ -> ()
+    }
+  Task.Run(Func<Task>(loop)) |> ignore
+  name, cts
+
 let private stdout (text : string) = 6uy, Encoding.UTF8.GetBytes text
 let private stderr (text : string) = 7uy, Encoding.UTF8.GetBytes text
 let private endRequest (protocolStatus : byte) = 3uy, [| 0uy; 0uy; 0uy; 0uy; protocolStatus; 0uy; 0uy; 0uy |]
+
+/// Run as a FastCGI worker process listening on `address` (`host:port`), one
+/// request at a time, answering each with its process id: what the tests of
+/// `spawn` start, through `dotnet Suave.Tests.dll --fake-fastcgi-worker`.
+let runFakeWorker (address : string) =
+  let i = address.LastIndexOf ':'
+  let listener = new TcpListener(IPAddress.Parse(address.Substring(0, i)), int (address.Substring(i + 1)))
+  listener.Start()
+  let pid = Environment.ProcessId
+  while true do
+    use client = listener.AcceptTcpClient()
+    serveOne (client.GetStream()) (fun _ ->
+      [ 6uy, Encoding.UTF8.GetBytes(sprintf "Content-Type: text/plain\r\n\r\npid=%d" pid); 3uy, Array.zeroCreate 8 ])
+    |> ignore
+  0
 
 let private freePort () =
   let l = new TcpListener(IPAddress.Loopback, 0)
@@ -306,6 +342,18 @@ let fastCgiTests (_ : SuaveConfig) =
       withSuave id appPort (fun client url ->
         Expect.equal (int (get client (url + "/info.php")).StatusCode) 502 "malformed")
 
+    testCase "runs requests over a named pipe" <| fun _ ->
+      let name, cts = startFakePipeApp (fun r -> [ stdout ("Content-Type: text/plain\r\n\r\n" + r.parameters.["SCRIPT_NAME"]); endRequest 0uy ])
+      use _ = cts
+      let port = freePort ()
+      let cfg = { defaultConfig with bindings = [ HttpBinding.createSimple HTTP "127.0.0.1" port ] }
+      let ctx = runWith cfg (fastCgi (NamedPipeEndPoint name) documentRoot.Value)
+      try
+        use client = new HttpClient()
+        Expect.equal (client.GetStringAsync(sprintf "http://127.0.0.1:%d/info.php" port).Result) "/info.php" "served over the pipe"
+      finally
+        disposeContext ctx
+
     testCase "an overloaded application is a 503, a slow one a 504" <| fun _ ->
       let appPort, cts = startFakeApp (fun _ -> [ endRequest 2uy ])
       use _ = cts
@@ -315,4 +363,73 @@ let fastCgiTests (_ : SuaveConfig) =
       use _ = slowCts
       withSuave (fun o -> { o with timeout = TimeSpan.FromMilliseconds 200. }) slowPort (fun client url ->
         Expect.equal (int (get client (url + "/info.php")).StatusCode) 504 "timeout")
+    ]
+
+/// Options that start this test assembly as fake FastCGI workers.
+let private fakeWorkers (workers : int) =
+  let assembly = typeof<AppRequest>.Assembly.Location
+  { fastCgiProcessOptions "dotnet" with
+      arguments = [ assembly; "--fake-fastcgi-worker" ]
+      listenArguments = fun address -> [ address ]
+      workers = workers
+      startTimeout = TimeSpan.FromSeconds 30. }
+
+let private pidOf (client : HttpClient) (url : string) =
+  let response = client.GetAsync(url + "/info.php").Result
+  Expect.equal (int response.StatusCode) 200 "served"
+  let body = bodyOf response
+  Expect.stringStarts body "pid=" "answered by a worker"
+  int (body.Substring 4)
+
+let private exited (pid : int) =
+  try (Diagnostics.Process.GetProcessById pid).WaitForExit 5000
+  with :? ArgumentException -> true
+
+[<Tests>]
+let fastCgiSpawnTests (_ : SuaveConfig) =
+  /// Run Suave in front of `pool`.
+  let withPool (pool : FastCgiPool) (body : HttpClient -> string -> unit) =
+    let port = freePort ()
+    let cfg = { defaultConfig with bindings = [ HttpBinding.createSimple HTTP "127.0.0.1" port ] }
+    let ctx = runWith cfg (fastCgi pool documentRoot.Value)
+    try
+      use client = new HttpClient()
+      body client (sprintf "http://127.0.0.1:%d" port)
+    finally
+      disposeContext ctx
+
+  testSequenced <| testList "FastCGI spawn" [
+    testCase "workers serve requests and are replaced after maxRequests, without failures" <| fun _ ->
+      use pool = spawn { fakeWorkers 1 with maxRequests = 3 }
+      withPool pool (fun client url ->
+        let pids = [ for _ in 1 .. 7 -> pidOf client url ]
+        Expect.equal (pids |> List.take 3 |> List.distinct |> List.length) 1 "one worker for the first three"
+        Expect.equal (pids |> List.distinct |> List.length) 3 "replaced after every third request"
+        Expect.isTrue (exited pids.Head) "the replaced worker stopped")
+
+    testCase "a worker that dies is restarted" <| fun _ ->
+      use pool = spawn (fakeWorkers 1)
+      withPool pool (fun client url ->
+        let first = pidOf client url
+        (Diagnostics.Process.GetProcessById first).Kill()
+        Expect.isTrue (exited first) "killed"
+        let second = pidOf client url
+        Expect.notEqual second first "a new worker answers")
+
+    testCase "requests are spread over the workers" <| fun _ ->
+      use pool = spawn (fakeWorkers 2)
+      Expect.equal pool.ProcessIds.Length 2 "two workers"
+      withPool pool (fun client url ->
+        let pids = [ for _ in 1 .. 6 -> pidOf client url ] |> List.distinct |> List.sort
+        Expect.equal pids (List.sort pool.ProcessIds) "both workers answered")
+
+    testCase "disposing the pool stops its workers" <| fun _ ->
+      let pool = spawn (fakeWorkers 2)
+      let pids = pool.ProcessIds
+      (pool :> IDisposable).Dispose()
+      for pid in pids do Expect.isTrue (exited pid) "worker stopped"
+
+    testCase "spawn fails when a worker never listens" <| fun _ ->
+      let options = { fastCgiProcessOptions "dotnet" with arguments = [ "--version" ]; listenArguments = (fun _ -> []); workers = 1 }
+      Expect.throwsT<InvalidOperationException> (fun () -> spawn options |> ignore) "the worker exited without listening"
   ]
