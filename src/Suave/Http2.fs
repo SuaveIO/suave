@@ -1477,6 +1477,8 @@ module Http2 =
     /// stream is kept in the stream table (and counts against
     /// `maxConcurrentStreams`) until it is closed and this is false.
     mutable handlerRunning  : bool
+    /// Cancels the request's handler while it runs (null otherwise).
+    mutable handlerCancel   : CancellationTokenSource
   }
 
   let newStreamData (peerInitialWindow: int32) (localInitialWindow: int32) =
@@ -1489,7 +1491,8 @@ module Http2 =
       trailers         = []
       endStreamReceived = false
       dispatched       = false
-      handlerRunning   = false }
+      handlerRunning   = false
+      handlerCancel    = null }
 
   /// Translate a list of decoded HPACK headers into the shape expected by
   /// `HttpRequest`: split the pseudo-headers (`:method`, `:path`,
@@ -1573,6 +1576,9 @@ module Http2 =
 
     let alive = ref true
     let closeEvent = new ManualResetEvent(false)
+    // Cancelled when the connection ends or the server stops: every
+    // handler's token is linked to it.
+    let handlersCancel = new CancellationTokenSource()
     let writeQueue = new ConcurrentQueue<Frame>()
 
     let procQueue = new BlockingQueueAgent<Message<HttpRequest>>()
@@ -1604,6 +1610,15 @@ module Http2 =
     let streams = new ConcurrentDictionary<int32, StreamData>()
     let mutable pendingReassembly : HeaderBlockReassembly option = None
     let connectionInboundWindow = newFlowControlWindow defaultSetting.initialWindowSize
+    // Ask a running handler to stop: its stream was reset, so nothing it
+    // writes would reach the client. `CancelAsync` runs the handler's
+    // cancellation on the thread pool, not on the read loop.
+    let cancelHandler (s: StreamData) =
+      match lock s (fun () -> s.handlerCancel) with
+      | null -> ()
+      | cts -> try cts.CancelAsync() |> ignore with :? ObjectDisposedException -> ()
+    let cancelAllHandlers () =
+      try handlersCancel.CancelAsync() |> ignore with :? ObjectDisposedException -> ()
     let connectionOutboundWindow = newFlowControlWindow defaultSetting.initialWindowSize
     // Guards the outbound windows: each stream's (outboundWindow,
     // outboundInitialWindow) pair and the connection window. Response
@@ -2085,6 +2100,7 @@ module Http2 =
       with _ -> ()
       match streams.TryGetValue streamId with
       | true, s ->
+        cancelHandler s
         setState s Closed
         tryPrune streamId s
       | _ -> ()
@@ -2121,6 +2137,7 @@ module Http2 =
     /// down if it is stuck behind a client that does not read.
     member private x.finish () = async {
       alive := false
+      cancelAllHandlers ()
       closeEvent.Set() |> ignore
       signalWindowUpdate ()
       let! acquired = Async.AwaitTask (writeMutex.WaitAsync(TimeSpan.FromSeconds 5.))
@@ -2131,15 +2148,39 @@ module Http2 =
       writeMutex.Release() |> ignore
     }
 
-    /// Build an HttpRequest from a completed stream's decoded headers + body,
-    /// run the webpart, and write the response back on the same stream.
-    member private x.dispatchStream (streamId: int32) (stream: StreamData) (webPart: WebPart) = async {
-      try
-        do! x.runStream streamId stream webPart
-      finally
-        lock stream (fun () -> stream.handlerRunning <- false)
+    /// Run the request's handler (`runStream`) on the thread pool, so the
+    /// read loop is not blocked by the WebPart or by flow-control waits
+    /// inside `writeResponseOnStream`. Exceptions are logged: a failing
+    /// WebPart must not bring down the whole connection.
+    ///
+    /// The handler runs with a cancellation token (`Async.CancellationToken`)
+    /// that is cancelled when the stream is reset, by either side, or the
+    /// connection ends or the server stops, so a handler need not run on
+    /// for a response nobody will receive. The stream counts against
+    /// `maxConcurrentStreams` until the handler has returned.
+    member private x.startHandler (streamId: int32) (stream: StreamData) (webPart: WebPart) =
+      let cts = CancellationTokenSource.CreateLinkedTokenSource handlersCancel.Token
+      lock stream (fun () ->
+        stream.handlerRunning <- true
+        stream.handlerCancel <- cts)
+      let finished () =
+        lock stream (fun () ->
+          stream.handlerRunning <- false
+          stream.handlerCancel <- null)
+        cts.Dispose()
         tryPrune streamId stream
-    }
+      // Exactly one continuation runs, even when the token is cancelled
+      // before the handler starts.
+      Async.StartWithContinuations(
+        async {
+          do! Async.SwitchToThreadPool()
+          return! x.runStream streamId stream webPart },
+        (fun () -> finished ()),
+        (fun ex ->
+          finished ()
+          Globals.writeMessage (sprintf "[Http2] stream dispatch failed: %s" ex.Message)),
+        (fun _ -> finished ()),
+        cts.Token)
 
     /// A response whose head could not be written safely (see
     /// `HttpOutput.invalidHeadField`) is replaced by the error handler's
@@ -2255,22 +2296,13 @@ module Http2 =
           do! x.writeResponseOnStream streamId notFound []
     }
 
-    /// Dispatch a stream asynchronously on the thread-pool so the read loop
-    /// is not blocked by the WebPart or by flow-control waits inside
-    /// `writeResponseOnStream`. Exceptions are swallowed and logged: a
-    /// failing WebPart must not bring down the whole connection.
+    /// Start the handler of a stream whose request is complete.
     member private x.dispatchStreamAsync (streamId: int32) (stream: StreamData) (webPart: WebPart) =
       // Marked here, on the read loop, so a second END_STREAM path can never
       // start a second handler, and the stream is never pruned while it runs.
       if not stream.dispatched then
         stream.dispatched <- true
-        lock stream (fun () -> stream.handlerRunning <- true)
-        Async.Start (async {
-          try
-            do! x.dispatchStream streamId stream webPart
-          with ex ->
-            Globals.writeMessage (sprintf "[Http2] stream dispatch failed: %s" ex.Message)
-        })
+        x.startHandler streamId stream webPart
 
     /// Process a completed header block. If the stream is in Idle / Open
     /// state and END_STREAM was set, dispatch immediately. If the block was
@@ -2555,6 +2587,7 @@ module Http2 =
         | RstStream _errorCode ->
           match streams.TryGetValue header.streamIdentifier with
           | true, s ->
+            cancelHandler s
             setState s Closed
             tryPrune header.streamIdentifier s
           | _ -> ()
@@ -2649,6 +2682,10 @@ module Http2 =
     /// reports an error. Returns when the loop terminates so the caller can
     /// recycle the connection.
     member x.runReadLoop (webPart: WebPart) : Async<unit> = async {
+      // Handlers run on their own tokens, so stopping the server must reach
+      // them through `handlersCancel`.
+      let! serverToken = Async.CancellationToken
+      use _onServerStop = serverToken.Register(fun () -> cancelAllHandlers ())
       let mutable shouldRun = true
       while shouldRun && !alive do
         let! readResult = Async.AwaitTask ((x.readRawBounded()).AsTask())
@@ -2782,9 +2819,8 @@ module Http2 =
         pseudo @ regular
       stream.bodyBuffer.Write(originalRequest.rawForm, 0, originalRequest.rawForm.Length)
       stream.dispatched <- true
-      stream.handlerRunning <- true
       streams.[1] <- stream
-      do! x.dispatchStream 1 stream webPart
+      x.startHandler 1 stream webPart
     }
 
     /// Top-level entry point used by the h2c upgrade handler. Runs the
