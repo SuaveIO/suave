@@ -87,6 +87,7 @@
     <Compile Include="WebSocket.fs" />
     <Compile Include="Stream.fs" />
     <Compile Include="Proxy.fs" />
+    <Compile Include="FastCgi.fs" />
   </ItemGroup>
   <Import Project="..\..\.paket\Paket.Restore.targets" />
 </Project>

@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Run PHP and other FastCGI applications behind Suave">
+  <title>FastCGI — Suave</title>
+  <link rel="shortcut icon" href="/images/favicon.ico" type="image/x-icon">
+  <link rel="icon" href="/images/favicon-32x32.png" sizes="32x32" type="image/png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,650;8..60,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<header>
+    <div class="container">
+      <nav>
+        <a class="logo" href="/">
+          <img src="/images/head_600_trans.png" alt="" width="36" height="36">
+          Suave
+        </a>
+        <button id="hamburger" class="hamburger" aria-label="Toggle menu">
+          <span></span><span></span><span></span>
+        </button>
+        <ul id="nav-links" class="nav-links">
+          <li><a href="/">Home</a></li>
+          <li><a href="/docs/">Docs</a></li>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/reference/">API</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a></li>
+          <li><a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a></li>
+          <li><button id="theme-toggle" class="theme-toggle" aria-label="Toggle theme">☾</button></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <div class="docs-layout">
+      <aside class="docs-sidebar" aria-label="Documentation">
+        <h2>Start</h2>
+        <ul>
+          <li><a href="/docs/">Overview</a></li>
+          <li><a href="/docs/getting-started.html">Getting started</a></li>
+          <li><a href="/docs/routing.html">Routing</a></li>
+          <li><a href="/docs/request-response.html">Requests &amp; responses</a></li>
+        </ul>
+        <h2>Core</h2>
+        <ul>
+          <li><a href="/docs/router.html">Router</a></li>
+          <li><a href="/docs/binding-config.html">Bindings &amp; config</a></li>
+          <li><a href="/docs/file-handling.html">Files</a></li>
+          <li><a href="/docs/composition.html">Composition</a></li>
+          <li><a href="/docs/async-and-composition.html">Async &amp; &gt;=&gt;</a></li>
+          <li><a href="/docs/operators.html">Operators</a></li>
+          <li><a href="/docs/sessions.html">Sessions</a></li>
+          <li><a href="/docs/validation.html">Validation &amp; security</a></li>
+          <li><a href="/docs/rate-limiting.html">Rate limiting</a></li>
+          <li><a href="/docs/logging.html">Logging</a></li>
+          <li><a href="/docs/websockets.html">WebSockets</a></li>
+          <li><a href="/docs/http2.html">HTTP/2</a></li>
+          <li><a href="/docs/fastcgi.html">FastCGI</a></li>
+          <li><a href="/docs/dotliquid.html">DotLiquid</a></li>
+          <li><a href="/docs/deployment.html">Deployment</a></li>
+          <li><a href="/docs/performance.html">Performance</a></li>
+        </ul>
+        <h2>Guides</h2>
+        <ul>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="/docs/api.html">Module map</a></li>
+          <li><a href="/reference/">API reference</a></li>
+        </ul>
+      </aside>
+      <div class="docs-content">
+
+        <h1>FastCGI</h1>
+        <p><code>Suave.FastCgi</code> runs requests in a FastCGI application, such as PHP-FPM, the way nginx's <code>fastcgi_pass</code> does. Each request opens a connection to the application, sends the CGI variables and the request body, and streams the application's response back to the client.</p>
+
+        <h2>Quick start</h2>
+        <div class="code-block"><pre><code>open System.Net.Sockets
+open Suave
+open Suave.FastCgi
+
+let root = "/var/www/html"
+let php = fastCgi (UnixDomainSocketEndPoint "/run/php/php8.3-fpm.sock") root
+
+startWebServer defaultConfig (choose [ php; Files.browse root ])</code></pre></div>
+        <p>A request whose path names a PHP script that exists under <code>root</code> runs in PHP-FPM; anything else falls through to the next WebPart, here the static files. Use an <code>IPEndPoint</code> or <code>DnsEndPoint</code> for an application that listens on TCP.</p>
+
+        <h2>Which script runs</h2>
+        <p>By default the script is the first segment of the request path that ends in <code>.php</code>:</p>
+        <ul>
+          <li><code>/info.php?a=1</code> runs <code>/info.php</code>.</li>
+          <li><code>/blog/index.php/2024/post</code> runs <code>/blog/index.php</code> with <code>PATH_INFO</code> set to <code>/2024/post</code>.</li>
+          <li><code>/blog/</code> runs <code>/blog/index.php</code> (<code>index</code>).</li>
+          <li><code>/logo.png</code>, and a script that does not exist, go to the next WebPart.</li>
+        </ul>
+        <p>Frameworks such as Laravel and Symfony send every request through one front controller and route on <code>REQUEST_URI</code>. Set <code>script</code> for that:</p>
+        <div class="code-block"><pre><code>let app =
+  { fastCgiOptions (UnixDomainSocketEndPoint "/run/php/php8.3-fpm.sock") "/var/www/app/public" with
+      script = Some "/index.php" }
+  |&gt; fastCgiWith
+
+startWebServer defaultConfig (choose [ Files.browse "/var/www/app/public"; app ])</code></pre></div>
+        <p>Put <code>Files.browse</code> first here, so existing static files are served directly and everything else reaches the framework.</p>
+
+        <h2>Options</h2>
+        <p>Start from <code>fastCgiOptions endpoint documentRoot</code> and change what you need:</p>
+        <ul>
+          <li><code>documentRoot</code>: where the scripts are, as the application sees them. <code>SCRIPT_FILENAME</code> is the script's path under it.</li>
+          <li><code>extensions</code> (<code>[ ".php" ]</code>) and <code>index</code> (<code>"index.php"</code>): which path segments are scripts, and what a directory runs.</li>
+          <li><code>checkScriptExists</code> (true): only run scripts that exist under <code>documentRoot</code> on this machine.</li>
+          <li><code>timeout</code> (60 seconds): how long to wait for the response headers before answering 504. The body then streams without a time limit.</li>
+          <li><code>parameters</code>: extra CGI variables, which replace standard ones of the same name.</li>
+          <li><code>onStderr</code> and <code>onError</code>: callbacks for the application's error output (PHP warnings) and for failed requests. Log here.</li>
+        </ul>
+
+        <h2>Requests and responses</h2>
+        <p>The application gets the standard CGI variables (<code>REQUEST_METHOD</code>, <code>REQUEST_URI</code>, <code>QUERY_STRING</code>, <code>SCRIPT_NAME</code>, <code>SCRIPT_FILENAME</code>, <code>REMOTE_ADDR</code>, <code>SERVER_PORT</code>, <code>HTTPS</code> over TLS, and so on), and an <code>HTTP_</code> variable for each request header. Repeated headers are joined, as nginx does.</p>
+        <p>Its response headers are passed on. A <code>Status</code> header sets the status, a <code>Location</code> header without one is a 302, and a <code>Content-Length</code> it sends is kept; otherwise the body is sent chunked. Suave answers 502 when the application cannot be reached or sends a malformed response, 503 when it reports being overloaded, and 504 when it does not answer in time.</p>
+        <p>Suave parses <code>multipart/form-data</code> bodies over HTTP/1.1 before any WebPart runs, so for those it rebuilds the body from the parsed fields and files, and PHP's <code>$_POST</code> and <code>$_FILES</code> work as usual. Fields come before files, and files a custom <code>filePartSink</code> stored elsewhere are left out. Over HTTP/2 the original body is sent.</p>
+
+        <h2>Security</h2>
+        <ul>
+          <li>A path with <code>.</code> or <code>..</code> segments, a backslash or a NUL is never sent to the application, and with <code>checkScriptExists</code> the script must be a file under <code>documentRoot</code>. That stops the classic PHP problem of <code>/uploads/avatar.png/x.php</code> running an uploaded image as code.</li>
+          <li>When the application runs on another host or in a container, Suave cannot see its files: set <code>checkScriptExists = false</code>, and keep PHP-FPM's own guards (<code>security.limit_extensions = .php</code> and <code>cgi.fix_pathinfo = 0</code>).</li>
+          <li>A <code>Proxy</code> request header is never passed on: as <code>HTTP_PROXY</code> it would set the outgoing proxy of many HTTP clients (httpoxy). Headers whose names contain an underscore or other unusual characters are dropped too, so a client cannot pass <code>X_Forwarded_For</code> off as <code>X-Forwarded-For</code>.</li>
+          <li>Behind a TLS-terminating proxy, Suave sees plain HTTP: add <code>parameters = [ "HTTPS", "on" ]</code> so the application builds https URLs.</li>
+        </ul>
+
+        <p>See also the <a href="/reference/">API reference</a>.</p>
+
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-links">
+        <a href="/docs/">Documentation</a>
+        <a href="/docs/recipes/">Recipes</a>
+        <a href="/reference/">API Reference</a>
+        <a href="/docs/faq.html">FAQ</a>
+        <a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a>
+        <a href="https://github.com/SuaveIO/suave/blob/master/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+      <p>&copy; 2026 Suave. Open source, Apache-2.0 licensed.</p>
+      <p>Suave is created and maintained by Ademar Gonzalez.</p>
+    </div>
+  </footer>
+  <script src="/js/main.js"></script>
+</body>
+</html>
