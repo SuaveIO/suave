@@ -4,10 +4,12 @@
 /// are forwarded; hop-by-hop headers (RFC 9110 §7.6.1) are not. The upstream's
 /// status, reason phrase, headers and body are streamed back to the client.
 ///
-/// Limitation: Suave parses `multipart/form-data` bodies before any WebPart
-/// runs (into `request.files` and `request.multiPartFields`), so their raw bytes
-/// are not available and such requests reach the upstream without a body.
-/// Other bodies, including `application/x-www-form-urlencoded`, are forwarded.
+/// With `Globals.readRequestBodiesOnDemand` the request body is streamed to
+/// the upstream as the client sent it, `multipart/form-data` included.
+/// Otherwise Suave parses `multipart/form-data` bodies before any WebPart runs
+/// (into `request.files` and `request.multiPartFields`), so their raw bytes are
+/// not available and such requests reach the upstream without a body; other
+/// bodies, including `application/x-www-form-urlencoded`, are forwarded.
 module Suave.Proxy
 
 open System
@@ -108,8 +110,17 @@ let private buildRequest (options : ProxyOptions) (trusted : HashSet<IPAddress>)
   let remote = normalizeIp (ctx.clientIp false [])
   let fromTrustedProxy = trusted.Contains remote
   let dropped = namedInConnection request.headers
-  let hasBody = request.rawForm.Length > 0
-  if hasBody then message.Content <- new ByteArrayContent(request.rawForm)
+  let hasBody =
+    match RequestBody.tryStream ctx with
+    | Some body ->
+      let content = new StreamContent(body.stream)
+      body.length |> Option.iter (fun n -> content.Headers.ContentLength <- Nullable n)
+      message.Content <- content
+      true
+    | None when request.rawForm.Length > 0 ->
+      message.Content <- new ByteArrayContent(request.rawForm)
+      true
+    | None -> false
   for (name, value) in request.headers do
     let skip =
       hopByHop.Contains name || replacedOnRequest.Contains name || dropped.Contains name

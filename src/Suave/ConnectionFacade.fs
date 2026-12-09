@@ -102,6 +102,34 @@ module internal RequestFraming =
       | ValueSome n -> Ok (Length n)
       | ValueNone -> Ok NoBody
 
+/// Where a request body deferred by `Globals.readRequestBodiesOnDemand` is.
+type internal PendingBodyState =
+  /// No body is deferred (none, or read before the web parts ran).
+  | NoPendingBody
+  /// Not read yet.
+  | Unread
+  /// Being read through `RequestBody.tryStream`, or by `RequestBody.read`.
+  | Streaming
+  /// Read to its end.
+  | BodyRead
+  /// Reading it failed: the connection cannot carry another request.
+  | BodyBroken
+
+/// A read-only stream whose reads are `readSome buffer offset count`.
+type internal ReadOnlyFuncStream(readSome : byte[] -> int -> int -> Task<int>) =
+  inherit Stream()
+  override _.ReadAsync(buffer : byte[], offset : int, count : int, _ : CancellationToken) = readSome buffer offset count
+  override x.Read(buffer : byte[], offset : int, count : int) = (readSome buffer offset count).GetAwaiter().GetResult()
+  override _.CanRead = true
+  override _.CanSeek = false
+  override _.CanWrite = false
+  override _.Length = raise (NotSupportedException())
+  override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
+  override _.Flush() = ()
+  override _.Seek(_, _) = raise (NotSupportedException())
+  override _.SetLength _ = raise (NotSupportedException())
+  override _.Write(_, _, _) = raise (NotSupportedException())
+
 type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPool: ConcurrentPool<ConnectionFacade>, tracker: ActiveConnectionTracker<ConnectionFacade>, cancellationToken: CancellationToken, webpart: WebPart) =
 
   static let mutable connectionIdCounter = 0L
@@ -145,6 +173,14 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
   // armed, so the sweeper can extend the deadline by the bytes received since
   // (`Globals.minRequestBodyDataRate`). -1 otherwise.
   let mutable bodyBytesBase = -1L
+  // A body deferred by `Globals.readRequestBodiesOnDemand`: how it is framed,
+  // its content type, whether the client waits for `100 Continue` (not sent
+  // yet), how much of a Content-Length body is left, and where it is.
+  let mutable bodyFraming = NoBody
+  let mutable bodyContentType = absentContentType
+  let mutable bodyExpectsContinue = false
+  let mutable bodyRemaining = 0L
+  let mutable bodyState = NoPendingBody
 
   let readFilePart boundary (headerParams : Dictionary<string,string>) fieldName contentType : SocketOp<HttpUpload option> =
     // Extract the filename from header params BEFORE opening any stream so that sink
@@ -636,10 +672,27 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       | Length n when n > int64 runtime.maxContentLength ->
         // Refused before any `100 Continue`, so the client need not send the body.
         return Result.Error (InputDataError (Some 413, "Payload too large"))
-      | Chunked when (match contentType with Choice1Of2 ce -> String.startsWith "multipart/form-data" ce | _ -> false) ->
+      | Chunked when not Globals.readRequestBodiesOnDemand
+                     && (match contentType with Choice1Of2 ce -> String.startsWith "multipart/form-data" ce | _ -> false) ->
         // The multipart parser reads straight from the connection and needs
         // the body's length to stay within it.
         return Result.Error (InputDataError (Some 411, "Length Required"))
+      | _ ->
+
+      // With `Globals.readRequestBodiesOnDemand` the body stays on the
+      // connection for `RequestBody` (and `100 Continue` waits for it). An
+      // h2c upgrade request keeps its body: HTTP/2 serves it from `rawForm`.
+      match framing with
+      | Length _ | Chunked when Globals.readRequestBodiesOnDemand && isNull (header "upgrade") ->
+        bodyFraming <- framing
+        bodyContentType <- contentType
+        bodyExpectsContinue <-
+          (match header "expect" with
+           | null -> false
+           | expect -> String.equalsOrdinalCI (expect.Trim()) "100-continue")
+        bodyRemaining <- (match framing with Length n -> n | _ -> 0L)
+        bodyState <- Unread
+        return Ok (this.buildRequest httpVersion path rawHost rawMethod rawQuery)
       | _ ->
 
       // 100-continue handling (the expectation token is case-insensitive)
@@ -709,6 +762,9 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
     files.Clear()
     multiPartFields.Clear()
     _rawForm <- [||]
+    bodyState <- NoPendingBody
+    bodyFraming <- NoBody
+    bodyExpectsContinue <- false
 
   /// Finish a request from a buffered head: synchronously for a request without a body
   /// or `Expect` header, otherwise on the streaming path, which behaves as before.
@@ -736,6 +792,176 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       if Volatile.Read(&headDeadline) = 0L || waitingIdle then
         this.armDeadline Globals.requestHeadTimeout false
       ValueTask<Result<HttpRequest,Error>>(this.readRequestAsync ValueNone false)
+
+  // -------------------------------------------------------------------------
+  // Bodies read on demand (`Globals.readRequestBodiesOnDemand`)
+  // -------------------------------------------------------------------------
+
+  /// Send `100 Continue` if the client waits for it. Written straight to the
+  /// transport: the web part is running, so `httpOutput`'s context is in use.
+  member private this.continueIfExpected () : Task<unit> =
+    if not bodyExpectsContinue then Task.FromResult(())
+    else
+      bodyExpectsContinue <- false
+      task {
+        let bytes = Globals.UTF8.GetBytes "HTTP/1.1 100 Continue\r\n\r\n"
+        let! _ = connection.transport.write(Memory<byte>(bytes)).AsTask()
+        let! _ = connection.transport.flush().AsTask()
+        ()
+      }
+
+  /// Start reading a deferred body: `100 Continue`, then the body deadline.
+  member private this.startBody () : Task<unit> =
+    task {
+      bodyState <- Streaming
+      do! this.continueIfExpected ()
+      this.armBodyDeadline()
+    }
+
+  member private this.endBody (ok : bool) =
+    this.disarmDeadline()
+    bodyState <- if ok then BodyRead else BodyBroken
+
+  /// `RequestBody.read`: the whole body, read as before the web parts.
+  member private this.readPendingBody () : Task<Result<byte[], Error>> =
+    task {
+      do! this.startBody ()
+      let! result =
+        match bodyFraming with
+        | Length n ->
+          task {
+            match! (this.parsePostData runtime.maxContentLength (Choice1Of2 (string n)) bodyContentType).AsTask() with
+            | Ok () -> return Ok _rawForm
+            | Result.Error e -> return Result.Error e
+          }
+        | Chunked ->
+          task {
+            match! readChunkedBody runtime.maxContentLength with
+            | Ok body ->
+              match bodyContentType with
+              | Choice1Of2 ce when String.startsWith "multipart/form-data" ce ->
+                // The streaming multipart parser needs the body's length, so
+                // a chunked one is parsed once it is all here.
+                match (try MultipartBody.parse runtime ce body files multiPartFields tempFiles with ex -> Result.Error ex.Message) with
+                | Ok () -> return Ok [||]
+                | Result.Error message -> return Result.Error (InputDataError (Some 400, "Bad Request: " + message))
+              | _ ->
+                _rawForm <- body
+                return Ok body
+            | Result.Error e -> return Result.Error e
+          }
+        | NoBody -> Task.FromResult(Ok [||])
+      this.endBody (Result.isOk result)
+      return result
+    }
+
+  /// `RequestBody.tryStream`: the body's bytes, read as the stream is.
+  member private this.openPendingBody () : Stream * int64 option =
+    bodyState <- Streaming
+    let mutable started = false
+    let fail (message : string) =
+      this.endBody false
+      raise (IOException message)
+    match bodyFraming with
+    | Length n ->
+      let readSome (buffer : byte[]) (offset : int) (count : int) : Task<int> =
+        task {
+          if not started then
+            started <- true
+            do! this.startBody ()
+          if bodyRemaining = 0L || count = 0 then return 0
+          else
+            let n = int (min (int64 count) bodyRemaining)
+            let mutable got = 0
+            do! reader.readPostData n (fun mem c ->
+                  mem.Span.Slice(0, c).CopyTo(Span<byte>(buffer, offset + got, c))
+                  got <- got + c)
+            if got < n then return fail "The client closed the connection before sending the whole request body"
+            else
+              bodyRemaining <- bodyRemaining - int64 got
+              if bodyRemaining = 0L then this.endBody true
+              return got
+        }
+      (new ReadOnlyFuncStream(readSome) :> Stream), Some n
+    | _ ->
+      // Chunked (RFC 9112 §7.1): chunk sizes, data and the trailer section
+      // are read as the stream is; the data is at most `maxContentLength`.
+      let mutable chunkLeft = 0L
+      let mutable total = 0L
+      let mutable finished = false
+      let readSome (buffer : byte[]) (offset : int) (count : int) : Task<int> =
+        task {
+          if not started then
+            started <- true
+            do! this.startBody ()
+          if chunkLeft = 0L && not finished then
+            match! reader.readLine() with
+            | Result.Error _ -> fail "The client closed the connection in the middle of the request body"
+            | Ok line ->
+              match RequestFraming.tryParseChunkSize line with
+              | ValueNone -> fail "Invalid chunk size in the request body"
+              | ValueSome 0L ->
+                match! reader.readHeadersInto (List<string*string>()) with
+                | Result.Error _ -> fail "Invalid trailer section in the request body"
+                | Ok _ ->
+                  finished <- true
+                  this.endBody true
+              | ValueSome size when total + size > int64 runtime.maxContentLength ->
+                fail "The request body is larger than maxContentLength"
+              | ValueSome size -> chunkLeft <- size
+          if finished || count = 0 then return 0
+          else
+            let n = int (min (int64 count) chunkLeft)
+            let mutable got = 0
+            do! reader.readPostData n (fun mem c ->
+                  mem.Span.Slice(0, c).CopyTo(Span<byte>(buffer, offset + got, c))
+                  got <- got + c)
+            if got < n then return fail "The client closed the connection in the middle of the request body"
+            else
+              chunkLeft <- chunkLeft - int64 got
+              total <- total + int64 got
+              if chunkLeft = 0L then
+                match! reader.readLine() with
+                | Ok "" -> ()
+                | _ -> fail "Invalid chunk in the request body"
+              return got
+        }
+      (new ReadOnlyFuncStream(readSome) :> Stream), None
+
+  /// The deferred body for `RequestBody`, or null when there is none.
+  member private this.pendingBody () : RequestBody.IPendingBody =
+    if bodyState <> Unread then Unchecked.defaultof<_>
+    else
+      { new RequestBody.IPendingBody with
+          member _.IsPending = bodyState = Unread
+          member _.ReadAll () = this.readPendingBody ()
+          member _.OpenStream () = this.openPendingBody () }
+
+  /// After the response: true when the connection can carry another request.
+  /// A body no web part read (or read only in part) is skipped when what is
+  /// left is at most `Globals.maxUnreadRequestBodyBytes`; otherwise, or when
+  /// the client still waits for `100 Continue` and may never send it, the
+  /// connection is closed.
+  member private this.finishPendingBody () : Task<bool> =
+    task {
+      match bodyState with
+      | NoPendingBody | BodyRead -> return true
+      | BodyBroken -> return false
+      | Unread | Streaming when bodyExpectsContinue -> return false
+      | Unread | Streaming ->
+        match bodyFraming with
+        | Length _ when bodyRemaining <= Globals.maxUnreadRequestBodyBytes ->
+          this.armBodyDeadline()
+          let! skipped = (reader.skip (int bodyRemaining)).AsTask()
+          this.disarmDeadline()
+          return Result.isOk skipped
+        | Chunked when bodyState = Unread ->
+          this.armBodyDeadline()
+          let! drained = readChunkedBody (int (min Globals.maxUnreadRequestBodyBytes (int64 Int32.MaxValue)))
+          this.disarmDeadline()
+          return Result.isOk drained
+        | _ -> return false
+    }
 
   member this.readRequest () : SocketOp<HttpRequest> =
     this.resetRequest()
@@ -821,7 +1047,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           not (ConnectionFacade.isHttp2PriorKnowledgePreface request.rawMethod request.rawPath request.httpVersion)
           && not (runtime.http2Enabled && ConnectionFacade.Http2UpgradeHandler.IsSome && ConnectionFacade.isH2cUpgradeRequest request) ->
         // runValue reports failures as an Error result rather than throwing.
-        httpOutput.runValue request webpart
+        httpOutput.runValueWith request webpart (this.pendingBody())
       | _ ->
         ValueTask<Result<bool, Error>>(this.processRequestAsync reqRes)
     else
@@ -876,7 +1102,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
             return Result.Error (Error.ConnectionError ex.Message)
         | _ ->
           try
-            let! runRes = httpOutput.run request webpart
+            let! runRes = (httpOutput.runValueWith request webpart (this.pendingBody())).AsTask()
             match runRes with
             | Result.Error err -> return Result.Error err
             | Ok keepAlive -> return Ok keepAlive
@@ -985,13 +1211,16 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           let head = pendingHead
           pendingHead <- HeadIncomplete
           let! b = this.processRequestFrom (this.requestFromHead head)
-          this.deleteTempFiles()
           match b with
+          | Ok b when b && bodyState <> NoPendingBody ->
+            let! reusable = this.finishPendingBody ()
+            flag <- reusable
           | Ok b ->
             flag <- b
           | Result.Error e ->
             flag <- false
             result <- Result.Error e
+          this.deleteTempFiles()
       return result
     }
 

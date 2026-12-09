@@ -2239,7 +2239,7 @@ module Http2 =
         let files = List<HttpUpload>()
         let fields = List<string * string>()
         let tempFiles = List<string>()
-        let multipartError =
+        let parseMultipart () =
           match regularHeaders |> List.tryFind (fun (n, _) -> n = "content-type") with
           | Some (_, ct) when ct.StartsWith("multipart/form-data", StringComparison.OrdinalIgnoreCase) ->
             try
@@ -2248,6 +2248,10 @@ module Http2 =
               | Result.Error e -> Some e
             with ex -> Some ex.Message
           | _ -> None
+        // With `Globals.readRequestBodiesOnDemand` the multipart body is
+        // parsed by `RequestBody.read`, or handed over by `tryStream`.
+        let onDemand = Globals.readRequestBodiesOnDemand && bodyBytes.Length > 0
+        let multipartError = if onDemand then None else parseMultipart ()
         let req =
           { HttpRequest.empty with
               httpVersion = "HTTP/2.0"
@@ -2284,6 +2288,19 @@ module Http2 =
         // Surface request trailers on userState before the webpart runs.
         if not (List.isEmpty incomingTrailers) then
           baseCtx.userState.[Trailers.RequestUserStateKey] <- box incomingTrailers
+        if onDemand then
+          let mutable pending = true
+          baseCtx.userState.[RequestBody.userStateKey] <-
+            box { new RequestBody.IPendingBody with
+                    member _.IsPending = pending
+                    member _.ReadAll () =
+                      pending <- false
+                      match parseMultipart () with
+                      | None -> Task.FromResult(Ok bodyBytes)
+                      | Some message -> Task.FromResult(Result.Error (InputDataError (Some 400, "Bad Request: " + message)))
+                    member _.OpenStream () =
+                      pending <- false
+                      (new MemoryStream(bodyBytes, false) :> Stream), Some (int64 bodyBytes.Length) }
         let! result = webPart baseCtx
         match result with
         | Some ctx ->

@@ -270,6 +270,31 @@ let fastCgiTests (_ : SuaveConfig) =
         Expect.stringContains (rawGet url "/%2e%2e/info.php") "static" "dot segments"
         Expect.isNone last.Value "the application was never asked")
 
+    testCase "with on-demand bodies the body reaches the application as sent, chunked too" <| fun _ ->
+      let appPort, cts, last = recordingApp ok
+      use _ = cts
+      let saved = Globals.readRequestBodiesOnDemand
+      Globals.readRequestBodiesOnDemand <- true
+      try
+        withSuave id appPort (fun client url ->
+          use form = new MultipartFormDataContent()
+          form.Add(new StringContent("hello"), "title")
+          form.Add(new ByteArrayContent(Encoding.ASCII.GetBytes "file-content"), "upload", "a.txt")
+          let bytes = form.ReadAsByteArrayAsync().Result
+          for chunked in [ false; true ] do
+            use content = new ByteArrayContent(bytes)
+            content.Headers.ContentType <- form.Headers.ContentType
+            use request = new HttpRequestMessage(HttpMethod.Post, url + "/info.php", Content = content)
+            if chunked then request.Headers.TransferEncodingChunked <- Nullable true
+            let response = client.SendAsync(request).Result
+            Expect.equal (int response.StatusCode) 200 "served"
+            let r = last.Value.Value
+            Expect.equal r.stdin bytes (sprintf "the body as the client sent it (chunked: %b)" chunked)
+            Expect.equal r.parameters.["CONTENT_TYPE"] (string form.Headers.ContentType) "its own boundary"
+            Expect.equal r.parameters.["CONTENT_LENGTH"] (string bytes.Length) "its length")
+      finally
+        Globals.readRequestBodiesOnDemand <- saved
+
     testCase "the request body is sent as STDIN with its type and length" <| fun _ ->
       let appPort, cts, last = recordingApp ok
       use _ = cts

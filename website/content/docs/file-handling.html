@@ -140,7 +140,7 @@ let app =
       </div>
 
       <h2>File Upload Handling</h2>
-      <p>Handle file uploads from forms:</p>
+      <p>Handle file uploads from forms. Suave reads uploads into temp files before the WebParts run; to read them only on the routes that accept them (after authentication, say), see <a href="/docs/request-response.html">reading bodies on demand</a>.</p>
       <div class="code-block">
         <pre><code>open Suave
 open Suave.Operators
