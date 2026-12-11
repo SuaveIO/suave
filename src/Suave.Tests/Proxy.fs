@@ -187,7 +187,7 @@ let private rawSend port verb path extraHeaders body =
 /// A self-signed, in-memory certificate for the TLS binding, mirroring the one
 /// the HTTP/2 ALPN tests build (the shipped `suave.p12` is SHA-1/1024-bit and
 /// modern OpenSSL rejects it).
-let private loadTestCertificate () =
+let internal loadTestCertificate () =
   use rsa = RSA.Create 2048
   let req =
     CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)

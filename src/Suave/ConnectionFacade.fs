@@ -181,6 +181,9 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
   let mutable bodyExpectsContinue = false
   let mutable bodyRemaining = 0L
   let mutable bodyState = NoPendingBody
+  // True when the connection closes after answering a request whose body was
+  // not read to its end, so the client may still be sending it.
+  let mutable lingerOnClose = false
 
   let readFilePart boundary (headerParams : Dictionary<string,string>) fieldName contentType : SocketOp<HttpUpload option> =
     // Extract the filename from header params BEFORE opening any stream so that sink
@@ -968,6 +971,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
     this.requestFromHead (reader.tryReadRequestHead requestHeaders)
 
   member this.exitHttpLoopWithError (err:Error) = task{
+      lingerOnClose <- (match err with InputDataError _ -> true | _ -> false)
       match err with
       | InputDataError (None, msg) ->
         let! _ = httpOutput.run HttpRequest.empty (RequestErrors.BAD_REQUEST msg)
@@ -1162,6 +1166,42 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       connection.transport.shutdown()
       reader.stop()
 
+  /// Close our side of the connection, which ends the response, then read and
+  /// discard what the client still sends until it closes too, for at most
+  /// `Globals.lingeringCloseTimeout`. Closing a socket that still receives
+  /// data resets the connection, and the client may lose the response.
+  /// Shutting the connection down (the server stopping) ends it early.
+  member private this.lingeringClose () : Task<unit> =
+    task {
+      let timeout = Globals.lingeringCloseTimeout
+      if timeout > TimeSpan.Zero then
+        use limit = new CancellationTokenSource(timeout)
+        let buffer = Globals.BufferPool.rent 8192
+        try
+          try
+            let socket =
+              match connection.transport with
+              | :? TcpTransport as tcp -> Volatile.Read(&tcp.acceptSocket)
+              | :? SslTransport as ssl -> Volatile.Read(&ssl.acceptSocket)
+              | _ -> null
+            if not (isNull socket) then
+              match connection.transport with
+              | :? SslTransport as ssl when not (isNull ssl.sslStream) ->
+                // close_notify: the end of the response, for TLS.
+                do! ssl.sslStream.ShutdownAsync().WaitAsync(limit.Token)
+              | _ -> ()
+              socket.Shutdown(System.Net.Sockets.SocketShutdown.Send)
+              // Read from the socket, under TLS too: what arrives is
+              // discarded, so it need not be decrypted.
+              let mutable left = 64L * 1024L * 1024L
+              while left > 0L do
+                let! n = socket.ReceiveAsync(Memory<byte>(buffer), System.Net.Sockets.SocketFlags.None, limit.Token)
+                left <- if n = 0 then 0L else left - int64 n
+          with _ -> () // The time is up, or the connection is gone.
+        finally
+          Globals.BufferPool.returnArray buffer true
+    }
+
   member private this.recycleConnection() =
       // Clear the line buffer to prevent data leakage and ensure clean state for reuse
       Array.Clear(connection.lineBuffer)
@@ -1215,8 +1255,12 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           | Ok b when b && bodyState <> NoPendingBody ->
             let! reusable = this.finishPendingBody ()
             flag <- reusable
+            lingerOnClose <- not reusable
           | Ok b ->
             flag <- b
+            match bodyState with
+            | Unread | Streaming | BodyBroken -> lingerOnClose <- true
+            | NoPendingBody | BodyRead -> ()
           | Result.Error e ->
             flag <- false
             result <- Result.Error e
@@ -1229,6 +1273,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
     if Globals.verbose then
       Globals.writeMessage $"[Conn:{connectionId}] accept: {clientIp} connected. Now has {tracker.ActiveConnectionCount} connected"
     connection.socketBinding <- binding
+    lingerOnClose <- false
     // Server shutdown ends a pending receive by shutting the connection down, so
     // transports need not pass the server token to every read.
     let shutdownOnCancel = cancellationToken.UnsafeRegister((fun state -> (state :?> ConnectionFacade).shutdown()), this)
@@ -1236,6 +1281,9 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       try
         reader.init()
         let! loopRes = this.requestLoop()
+        if lingerOnClose then
+          this.disarmDeadline()
+          do! this.lingeringClose ()
         match loopRes with
         | Ok () -> ()
         | Result.Error err ->
