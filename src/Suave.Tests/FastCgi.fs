@@ -390,10 +390,14 @@ let fastCgiTests (_ : SuaveConfig) =
         Expect.equal (int (get client (url + "/info.php")).StatusCode) 504 "timeout")
     ]
 
+/// What the workers wrote and why requests failed, for failure messages.
+let private poolLog = Collections.Concurrent.ConcurrentQueue<string>()
+
 /// Options that start this test assembly as fake FastCGI workers.
 let private fakeWorkers (workers : int) =
   let assembly = typeof<AppRequest>.Assembly.Location
   { fastCgiProcessOptions "dotnet" with
+      onOutput = fun line -> poolLog.Enqueue("worker: " + line)
       arguments = [ assembly; "--fake-fastcgi-worker" ]
       listenArguments = fun address -> [ address ]
       workers = workers
@@ -433,11 +437,16 @@ let fastCgiSpawnTests (_ : SuaveConfig) =
   let withPool (pool : FastCgiPool) (body : HttpClient -> string -> unit) =
     let port = freePort ()
     let cfg = { defaultConfig with bindings = [ HttpBinding.createSimple HTTP "127.0.0.1" port ] }
-    let ctx = runWith cfg (fastCgi pool documentRoot.Value)
+    let options = { fastCgiOptions pool documentRoot.Value with onError = fun _ ex -> poolLog.Enqueue("request: " + string ex) }
+    let ctx = runWith cfg (fastCgiWith options)
     try
-      use client = new HttpClient()
-      body client (sprintf "http://127.0.0.1:%d" port)
+      try
+        use client = new HttpClient()
+        body client (sprintf "http://127.0.0.1:%d" port)
+      with ex ->
+        failtestf "%s\n%s" ex.Message (String.Join("\n", poolLog))
     finally
+      poolLog.Clear()
       disposeContext ctx
 
   testSequenced <| testList "FastCGI spawn" [
