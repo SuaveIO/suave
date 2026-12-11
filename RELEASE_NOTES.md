@@ -1,4 +1,4 @@
-## Unreleased
+## New in v4.1.1 (Released 2026-12-11)
 * A response after which Suave closes the connection says so with `Connection: close` (RFC 9112 §9.6): the error responses to malformed or oversized requests (400, 411, 413, 431, 501), and with `Globals.readRequestBodiesOnDemand`, a response that leaves a body Suave cannot skip. A client could otherwise send its next request on a connection that was closing
 * An HTTPS connection that ends normally ends with a TLS `close_notify` (RFC 8446 §6.1), so a client can tell a complete response from a cut connection. The TLS transport also closes its socket gracefully: disposing its streams first closed it at once
 
