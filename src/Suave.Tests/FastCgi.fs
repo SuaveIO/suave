@@ -462,8 +462,11 @@ let fastCgiSpawnTests (_ : SuaveConfig) =
       use pool = spawn (fakeWorkers 1)
       withPool pool (fun client url ->
         let first = pidOf client url
+        poolLog.Enqueue(sprintf "worker reports pid %d; pool pids %A" first pool.ProcessIds)
         (Diagnostics.Process.GetProcessById first).Kill()
         Expect.isTrue (exited first) "killed"
+        for pid in pool.ProcessIds do
+          poolLog.Enqueue(sprintf "after the kill, pool pid %d exited: %b" pid (exited' 0 pid))
         let second = pidOf client url
         Expect.notEqual second first "a new worker answers")
 
