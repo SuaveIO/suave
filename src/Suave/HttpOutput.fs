@@ -219,6 +219,9 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
         ; userState = Globals.DictionaryPool.Get()
         ; response = HttpResult.empty }
 
+  // The deferred request body of the response being produced, if any.
+  let mutable pendingBodyOfResponse : RequestBody.IPendingBody = Unchecked.defaultof<_>
+
   let handleError =
     fun ex -> runtime.errorHandler ex "request failed" { HttpContext.empty with connection = connection; runtime = runtime }
 
@@ -696,17 +699,27 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
         return Result.Error(Error.ConnectionError ex.Message)
     }
 
+  /// With a body still on the connection that cannot be skipped after the
+  /// response, the connection closes: the response says so (RFC 9112 §9.6).
+  member private this.announceBodyClose (ctx : HttpContext) =
+    let body = pendingBodyOfResponse
+    if isNull (box body) || not body.ClosesConnection || HttpOutput.responseCloses ctx.response.headers then ctx
+    else
+      let headers = ctx.response.headers |> List.filter (fun (k, _) -> not (String.equalsOrdinalCI k "connection"))
+      { ctx with response = { ctx.response with headers = ("Connection", "close") :: headers } }
+
   member private this.finishRun (webPartResult : ValueTask<HttpContext option>) : Task<Result<bool,Error>> =
     task {
       try
         match! webPartResult with
         | Some ctx ->
+          let ctx = this.announceBodyClose ctx
           do! this.writeResponse ctx
           return Ok (HttpOutput.keepAlive ctx)
         | None ->
           // No web part handled the request: answer 404 rather than close
           // the connection without a response.
-          let ctx = { freshContext with response = HttpOutput.notFound }
+          let ctx = this.announceBodyClose { freshContext with response = HttpOutput.notFound }
           do! this.writeResponse ctx
           return Ok (HttpOutput.keepAlive ctx)
       with ex ->
@@ -725,6 +738,7 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
     try
       freshContext.request <- request
       freshContext.userState.Clear()
+      pendingBodyOfResponse <- pendingBody
       if not (isNull (box pendingBody)) then
         freshContext.userState.[RequestBody.userStateKey] <- box pendingBody
       let webPartResult = webPartCompletion.Start(webPart freshContext)
@@ -737,6 +751,7 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
           // No web part handled the request: answer 404 rather than close
           // the connection without a response.
           | None -> { freshContext with response = HttpOutput.notFound }
+        let ctx = if isNull (box pendingBody) then ctx else this.announceBodyClose ctx
         let written = this.writeResponse ctx
         if written.IsCompletedSuccessfully then
           ValueTask<Result<bool,Error>>(Ok (HttpOutput.keepAlive ctx))

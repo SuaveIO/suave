@@ -139,7 +139,8 @@ let requestBodyTests (_ : SuaveConfig) =
             ("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
              + "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
              + "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") 5000
-        Expect.equal (count text "HTTP/1.1 200") 3 "three responses on one connection")
+        Expect.equal (count text "HTTP/1.1 200") 3 "three responses on one connection"
+        Expect.equal (count text "Connection: close") 1 "only the last response, whose request asked, closes")
 
     testCase "an unread body over the limit closes the connection after the response" <| fun _ ->
       withOnDemand 10L (OK "ok") (fun port ->
@@ -148,7 +149,8 @@ let requestBodyTests (_ : SuaveConfig) =
           exchange port
             (sprintf "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n%s" body
              + "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") 5000
-        Expect.equal (count text "HTTP/1.1 200") 1 "only the first request answered")
+        Expect.equal (count text "HTTP/1.1 200") 1 "only the first request answered"
+        Expect.stringContains text "Connection: close" "the response says the connection closes")
 
     testCase "100 Continue is sent only when the body is read" <| fun _ ->
       let app = choose [ Filters.path "/read" >=> beforeAndAfterRead; RequestErrors.UNAUTHORIZED "no" ]
@@ -226,6 +228,32 @@ let private slowUpload (port : int) (tls : bool) (head : string) (pieces : int) 
     if n <= 0 then go <- false else received.Write(buffer, 0, n)
   sent, Encoding.ASCII.GetString(received.ToArray())
 
+/// A stream that keeps a copy of every byte read through it.
+type private InboundRecorder(inner : Stream) =
+  inherit Stream()
+  let received = new MemoryStream()
+  member _.Received() = received.ToArray()
+  override _.Read(buffer : byte[], offset : int, count : int) =
+    let n = inner.Read(buffer, offset, count)
+    received.Write(buffer, offset, n)
+    n
+  override _.Write(buffer : byte[], offset : int, count : int) = inner.Write(buffer, offset, count)
+  override _.Flush() = inner.Flush()
+  override _.CanRead = true
+  override _.CanWrite = true
+  override _.CanSeek = false
+  override _.Length = raise (NotSupportedException())
+  override _.Position with get () = raise (NotSupportedException()) and set _ = raise (NotSupportedException())
+  override _.Seek(_, _) = raise (NotSupportedException())
+  override _.SetLength _ = raise (NotSupportedException())
+
+/// The content types of the TLS records in `bytes` (RFC 5246 §6.2.1).
+let private tlsRecordTypes (bytes : byte[]) =
+  let mutable i = 0
+  [ while i + 5 <= bytes.Length do
+      yield bytes.[i]
+      i <- i + 5 + ((int bytes.[i + 3] <<< 8) ||| int bytes.[i + 4]) ]
+
 let private bigPost = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n"
 
 [<Tests>]
@@ -243,6 +271,7 @@ let lingeringCloseTests (_ : SuaveConfig) =
   let expectDelivered status (sent, response : string) =
     Expect.equal sent 20 "the whole upload was sent without a reset"
     Expect.stringStarts response ("HTTP/1.1 " + status) "the response arrived"
+    Expect.stringContains response "Connection: close" "and says the connection closes"
 
   testSequenced <| testList "Lingering close" [
     testCase "a client still uploading gets the 413 of a refused body" <| fun _ ->
@@ -279,4 +308,19 @@ let lingeringCloseTests (_ : SuaveConfig) =
           Expect.isLessThan sent 200 "then closed")
       finally
         Globals.lingeringCloseTimeout <- saved
+
+    testCase "an HTTPS connection ends with close_notify" <| fun _ ->
+      withSmallLimit (HTTPS (Suave.Tests.Proxy.loadTestCertificate ())) (fun port ->
+        use client = new TcpClient()
+        client.Connect(IPAddress.Loopback, port)
+        let recorder = new InboundRecorder(client.GetStream())
+        use ssl = new Security.SslStream(recorder, false, fun _ _ _ _ -> true)
+        // TLS 1.2: record types stay visible, so an alert can be told apart
+        // from application data without decrypting it.
+        ssl.AuthenticateAsClient(Security.SslClientAuthenticationOptions(TargetHost = "localhost", EnabledSslProtocols = Security.Authentication.SslProtocols.Tls12))
+        let request = Encoding.ASCII.GetBytes "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        ssl.Write(request, 0, request.Length)
+        use reader = new StreamReader(ssl)
+        Expect.stringStarts (reader.ReadToEnd()) "HTTP/1.1 200" "served"
+        Expect.contains (tlsRecordTypes (recorder.Received())) 21uy "an alert record (close_notify) before the connection closed")
   ]

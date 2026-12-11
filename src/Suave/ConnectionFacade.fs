@@ -938,7 +938,21 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       { new RequestBody.IPendingBody with
           member _.IsPending = bodyState = Unread
           member _.ReadAll () = this.readPendingBody ()
-          member _.OpenStream () = this.openPendingBody () }
+          member _.OpenStream () = this.openPendingBody ()
+          member _.ClosesConnection = not (this.unreadBodyCanBeSkipped ()) }
+
+  /// Whether `finishPendingBody` will try to skip what is left of the body
+  /// rather than close the connection.
+  member private this.unreadBodyCanBeSkipped () =
+    match bodyState with
+    | NoPendingBody | BodyRead -> true
+    | BodyBroken -> false
+    | Unread | Streaming when bodyExpectsContinue -> false
+    | Unread | Streaming ->
+      match bodyFraming with
+      | Length _ -> bodyRemaining <= Globals.maxUnreadRequestBodyBytes
+      | Chunked -> bodyState = Unread
+      | NoBody -> true
 
   /// After the response: true when the connection can carry another request.
   /// A body no web part read (or read only in part) is skipped when what is
@@ -972,15 +986,18 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
 
   member this.exitHttpLoopWithError (err:Error) = task{
       lingerOnClose <- (match err with InputDataError _ -> true | _ -> false)
+      // The connection closes after this answer: a request that asked to
+      // close makes the response say so (RFC 9112 §9.6).
+      let closing = { HttpRequest.empty with headers = List<string*string>([ "connection", "close" ]) }
       match err with
       | InputDataError (None, msg) ->
-        let! _ = httpOutput.run HttpRequest.empty (RequestErrors.BAD_REQUEST msg)
+        let! _ = httpOutput.run closing (RequestErrors.BAD_REQUEST msg)
         ()
 
       | InputDataError (Some status,msg) ->
         match Http.HttpCode.tryParse status with 
         | (Choice1Of2 statusCode) ->
-          let! _ = httpOutput.run HttpRequest.empty (Response.response statusCode (Globals.UTF8.GetBytes msg))
+          let! _ = httpOutput.run closing (Response.response statusCode (Globals.UTF8.GetBytes msg))
           ()
         | (Choice2Of2 _err) when status = 431 ->
           // No HttpCode case for 431 (RFC 6585 §5).
@@ -990,10 +1007,10 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
                                      { ctx.response with
                                          status = { code = 431; reason = "Request Header Fields Too Large" }
                                          content = Bytes (Globals.UTF8.GetBytes msg) } })
-          let! _ = httpOutput.run HttpRequest.empty tooLarge
+          let! _ = httpOutput.run closing tooLarge
           ()
         | (Choice2Of2 _err) ->
-          let! _ = httpOutput.run HttpRequest.empty (RequestErrors.BAD_REQUEST msg)
+          let! _ = httpOutput.run closing (RequestErrors.BAD_REQUEST msg)
           ()
       | _ -> ()
       return Ok(false)
@@ -1185,11 +1202,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
               | :? SslTransport as ssl -> Volatile.Read(&ssl.acceptSocket)
               | _ -> null
             if not (isNull socket) then
-              match connection.transport with
-              | :? SslTransport as ssl when not (isNull ssl.sslStream) ->
-                // close_notify: the end of the response, for TLS.
-                do! ssl.sslStream.ShutdownAsync().WaitAsync(limit.Token)
-              | _ -> ()
+              do! this.closeNotify limit.Token
               socket.Shutdown(System.Net.Sockets.SocketShutdown.Send)
               // Read from the socket, under TLS too: what arrives is
               // discarded, so it need not be decrypted.
@@ -1200,6 +1213,20 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           with _ -> () // The time is up, or the connection is gone.
         finally
           Globals.BufferPool.returnArray buffer true
+    }
+
+  /// Over TLS, send close_notify: the connection ends here, not because it
+  /// was cut (RFC 8446 §6.1). Never throws.
+  member private this.closeNotify (ct : CancellationToken) : Task<unit> =
+    task {
+      match connection.transport with
+      | :? SslTransport as ssl ->
+        match Volatile.Read(&ssl.sslStream) with
+        | null -> ()
+        | stream ->
+          try do! stream.ShutdownAsync().WaitAsync(ct)
+          with _ -> ()
+      | _ -> ()
     }
 
   member private this.recycleConnection() =
@@ -1284,6 +1311,9 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         if lingerOnClose then
           this.disarmDeadline()
           do! this.lingeringClose ()
+        elif not cancellationToken.IsCancellationRequested then
+          use limit = new CancellationTokenSource(TimeSpan.FromSeconds 1.)
+          do! this.closeNotify limit.Token
         match loopRes with
         | Ok () -> ()
         | Result.Error err ->
