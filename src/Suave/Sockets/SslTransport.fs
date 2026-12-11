@@ -145,6 +145,14 @@ type SslTransport(listenSocket: Socket, certificate: X509Certificate, cancellati
 
   member this.shutdown() =
     lock socketLock (fun () ->
+      // The socket first: disposing the streams closes it at once, which
+      // skips the graceful close (and can reset the connection, losing a
+      // close_notify still on its way).
+      let socket = this.acceptSocket
+      if socket <> null then
+        this.acceptSocket <- null
+        shutdownSocket socket
+
       if this.sslStream <> null then
         try
           this.sslStream.Dispose()
@@ -156,11 +164,6 @@ type SslTransport(listenSocket: Socket, certificate: X509Certificate, cancellati
           this.networkStream.Dispose()
           this.networkStream <- null
         with _ -> ()
-      
-      let socket = this.acceptSocket
-      if socket <> null then
-        this.acceptSocket <- null
-        shutdownSocket socket
     )
 
   interface ITransport with

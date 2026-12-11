@@ -2300,7 +2300,8 @@ module Http2 =
                       | Some message -> Task.FromResult(Result.Error (InputDataError (Some 400, "Bad Request: " + message)))
                     member _.OpenStream () =
                       pending <- false
-                      (new MemoryStream(bodyBytes, false) :> Stream), Some (int64 bodyBytes.Length) }
+                      (new MemoryStream(bodyBytes, false) :> Stream), Some (int64 bodyBytes.Length)
+                    member _.ClosesConnection = false }
         let! result = webPart baseCtx
         match result with
         | Some ctx ->

@@ -27,6 +27,9 @@ type internal IPendingBody =
   abstract ReadAll : unit -> Task<Result<byte[], Error>>
   /// The body's bytes (de-chunked) as a stream, and its length when known.
   abstract OpenStream : unit -> Stream * int64 option
+  /// True when, as the body stands now, the connection must close after the
+  /// response: what is left of it cannot be skipped.
+  abstract ClosesConnection : bool
 
 let internal userStateKey = "Suave.RequestBody.pending"
 
