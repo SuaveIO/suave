@@ -215,6 +215,15 @@ let mutable readRequestBodiesOnDemand = false
 /// Defaults to 64 KiB.
 let mutable maxUnreadRequestBodyBytes = 65536L
 
+/// How long Suave keeps reading, and discarding, what a client still sends
+/// after answering a request without reading all of its body (a 413, or a
+/// refused upload with `readRequestBodiesOnDemand`) and closing its side of
+/// the connection. Closing at once would reset the connection, and a client
+/// still sending could lose the response. It ends as soon as the client
+/// closes, and after 64 MiB in any case. Zero or less closes at once. Applies
+/// to every server in the process. Defaults to 2 seconds.
+let mutable lingeringCloseTimeout = TimeSpan.FromSeconds 2.
+
 /// The most connections a binding serves at once. While it has this many open,
 /// it stops accepting, and new clients wait in the operating system's listen
 /// backlog until one closes. Zero or less means no limit. Applies to every

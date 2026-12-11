@@ -192,3 +192,91 @@ let requestBodyTests (_ : SuaveConfig) =
         Expect.equal response.Version HttpVersion.Version20 "HTTP/2"
         Expect.equal (response.Content.ReadAsStringAsync().Result) "0|1" "parsed on demand")
   ]
+
+/// Announce a large body and upload it in pieces, each `pauseMs` after the
+/// last, as a client that only reads the response once it has sent all it
+/// has. Returns the pieces sent before a write failed, and the response.
+let private slowUpload (port : int) (tls : bool) (head : string) (pieces : int) (pauseMs : int) =
+  use client = new TcpClient()
+  client.NoDelay <- true
+  client.Connect(IPAddress.Loopback, port)
+  use s : Stream =
+    if tls then
+      let ssl = new Security.SslStream(client.GetStream(), false, fun _ _ _ _ -> true)
+      ssl.AuthenticateAsClient "localhost"
+      ssl
+    else client.GetStream()
+  s.ReadTimeout <- 5000
+  let bytes = Encoding.ASCII.GetBytes head
+  s.Write(bytes, 0, bytes.Length)
+  let piece : byte[] = Array.create 4096 120uy
+  let mutable sent = 0
+  let mutable writing = true
+  while writing && sent < pieces do
+    Thread.Sleep pauseMs
+    try
+      s.Write(piece, 0, piece.Length)
+      sent <- sent + 1
+    with _ -> writing <- false
+  use received = new MemoryStream()
+  let buffer = Array.zeroCreate 8192
+  let mutable go = true
+  while go do
+    let n = try s.Read(buffer, 0, buffer.Length) with _ -> 0
+    if n <= 0 then go <- false else received.Write(buffer, 0, n)
+  sent, Encoding.ASCII.GetString(received.ToArray())
+
+let private bigPost = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n"
+
+[<Tests>]
+let lingeringCloseTests (_ : SuaveConfig) =
+  /// Run a server that refuses every body over 1000 bytes with 413.
+  let withSmallLimit (scheme : Protocol) (body : int -> unit) =
+    let port = freePort ()
+    let cfg =
+      { defaultConfig with
+          bindings = [ HttpBinding.create scheme IPAddress.Loopback (uint16 port) ]
+          maxContentLength = 1000 }
+    let ctx = runWith cfg (OK "ok")
+    try body port finally disposeContext ctx
+
+  let expectDelivered status (sent, response : string) =
+    Expect.equal sent 20 "the whole upload was sent without a reset"
+    Expect.stringStarts response ("HTTP/1.1 " + status) "the response arrived"
+
+  testSequenced <| testList "Lingering close" [
+    testCase "a client still uploading gets the 413 of a refused body" <| fun _ ->
+      withSmallLimit HTTP (fun port ->
+        slowUpload port false (bigPost + "\r\n") 20 20 |> expectDelivered "413")
+
+    testCase "a client still uploading gets the 413 over TLS" <| fun _ ->
+      withSmallLimit (HTTPS (Suave.Tests.Proxy.loadTestCertificate ())) (fun port ->
+        slowUpload port true (bigPost + "\r\n") 20 20 |> expectDelivered "413")
+
+    testCase "a client still uploading a body no web part read gets the response" <| fun _ ->
+      let saved = Globals.readRequestBodiesOnDemand
+      Globals.readRequestBodiesOnDemand <- true
+      let port = freePort ()
+      let cfg =
+        { defaultConfig with
+            bindings = [ HttpBinding.createSimple HTTP "127.0.0.1" port ]
+            maxContentLength = 100000000 }
+      let ctx = runWith cfg (RequestErrors.UNAUTHORIZED "no")
+      try
+        slowUpload port false (bigPost + "\r\n") 20 20 |> expectDelivered "401"
+        slowUpload port false (bigPost + "Connection: close\r\n\r\n") 20 20 |> expectDelivered "401"
+      finally
+        disposeContext ctx
+        Globals.readRequestBodiesOnDemand <- saved
+
+    testCase "a client that never stops sending is cut off" <| fun _ ->
+      let saved = Globals.lingeringCloseTimeout
+      Globals.lingeringCloseTimeout <- TimeSpan.FromMilliseconds 300.
+      try
+        withSmallLimit HTTP (fun port ->
+          let sent, _ = slowUpload port false (bigPost + "\r\n") 250 20
+          Expect.isGreaterThan sent 5 "read for a while"
+          Expect.isLessThan sent 200 "then closed")
+      finally
+        Globals.lingeringCloseTimeout <- saved
+  ]
