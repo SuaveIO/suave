@@ -716,9 +716,17 @@ type HttpOutput(connection: Connection, runtime: HttpRuntime) =
   /// `run` without a Task per request: completes synchronously when the web part
   /// and the response write do, which is the common case.
   member internal this.runValue (request:HttpRequest) (webPart : WebPart) : ValueTask<Result<bool,Error>> =
+    this.runValueWith request webPart null
+
+  /// `runValue` for a request whose body is still on the connection
+  /// (`Globals.readRequestBodiesOnDemand`): `pendingBody`, when not null, is
+  /// where `RequestBody` finds it.
+  member internal this.runValueWith (request:HttpRequest) (webPart : WebPart) (pendingBody : RequestBody.IPendingBody) : ValueTask<Result<bool,Error>> =
     try
       freshContext.request <- request
       freshContext.userState.Clear()
+      if not (isNull (box pendingBody)) then
+        freshContext.userState.[RequestBody.userStateKey] <- box pendingBody
       let webPartResult = webPartCompletion.Start(webPart freshContext)
       if not webPartResult.IsCompletedSuccessfully then
         ValueTask<Result<bool,Error>>(this.finishRun webPartResult)

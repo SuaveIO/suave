@@ -401,6 +401,7 @@ let private isCgiSafeHeaderName (name : string) =
 type private BodyPiece =
   | Data of byte[]
   | FileData of string
+  | StreamData of Stream * int64
 
 /// Suave parses a `multipart/form-data` body over HTTP/1.1 before any WebPart
 /// runs, keeping only its fields and files. Build an equivalent body from
@@ -424,19 +425,35 @@ let private multipartBody (request : HttpRequest) =
       Data (utf8 (sprintf "--%s--\r\n" boundary)) ]
   "multipart/form-data; boundary=" + boundary, pieces
 
-let private requestBody (request : HttpRequest) =
-  let contentType = request.headers |> List.ofSeq |> List.tryFind (fun (n, _) -> comparer.Equals(n, "content-type")) |> Option.map snd
-  match contentType with
-  | Some ct when ct.StartsWith("multipart/form-data", StringComparison.OrdinalIgnoreCase)
-                 && request.rawForm.Length = 0
-                 && (request.files.Count > 0 || request.multiPartFields.Count > 0) ->
-    let ct, pieces = multipartBody request
-    Some ct, pieces
-  | ct ->
-    ct, (if request.rawForm.Length > 0 then [ Data request.rawForm ] else [])
+/// The body to send: with `Globals.readRequestBodiesOnDemand`, the body
+/// still on the connection, streamed as the client sent it; otherwise what
+/// Suave read (a parsed multipart body rebuilt).
+let private requestBody (ctx : HttpContext) : Task<string option * BodyPiece list> =
+  task {
+    let request = ctx.request
+    let contentType = request.headers |> List.ofSeq |> List.tryFind (fun (n, _) -> comparer.Equals(n, "content-type")) |> Option.map snd
+    match RequestBody.tryStream ctx with
+    | Some { stream = stream; length = Some n } ->
+      return contentType, [ StreamData (stream, n) ]
+    | Some { stream = stream; length = None } ->
+      // A chunked body: CONTENT_LENGTH goes first, so read it all
+      // (within maxContentLength).
+      use buffer = new MemoryStream()
+      do! stream.CopyToAsync buffer
+      return contentType, [ Data (buffer.ToArray()) ]
+    | None ->
+    match contentType with
+    | Some ct when ct.StartsWith("multipart/form-data", StringComparison.OrdinalIgnoreCase)
+                   && request.rawForm.Length = 0
+                   && (request.files.Count > 0 || request.multiPartFields.Count > 0) ->
+      let ct, pieces = multipartBody request
+      return Some ct, pieces
+    | ct ->
+      return ct, (if request.rawForm.Length > 0 then [ Data request.rawForm ] else [])
+  }
 
 let private bodyLength pieces =
-  pieces |> List.sumBy (function Data b -> int64 b.Length | FileData f -> FileInfo(f).Length)
+  pieces |> List.sumBy (function Data b -> int64 b.Length | FileData f -> FileInfo(f).Length | StreamData (_, n) -> n)
 
 /// The CGI variables for a request (RFC 3875 §4.1), then the HTTP_ variables
 /// for its headers, then `options.parameters`.
@@ -981,7 +998,7 @@ let private run (options : FastCgiOptions) (ctx : HttpContext) (target : string 
     let mutable connection : Stream = null
     try
       try
-        let contentType, pieces = requestBody ctx.request
+        let! contentType, pieces = requestBody ctx
         let parameters = cgiParams options ctx target contentType (bodyLength pieces)
         let! connected = connectAsync options.endpoint linked.Token
         connection <- connected
@@ -995,6 +1012,8 @@ let private run (options : FastCgiOptions) (ctx : HttpContext) (target : string 
         for piece in pieces do
           match piece with
           | Data b -> do! Protocol.writeBytesAsync out Protocol.Stdin b linked.Token
+          | StreamData (body, _) ->
+            do! Protocol.writeStreamAsync out Protocol.Stdin body linked.Token
           | FileData path ->
             use file = IO.File.OpenRead path
             do! Protocol.writeStreamAsync out Protocol.Stdin file linked.Token
@@ -1054,10 +1073,12 @@ let private run (options : FastCgiOptions) (ctx : HttpContext) (target : string 
 /// `options.timeout`. Throws `ArgumentException` immediately for invalid
 /// options.
 ///
-/// Over HTTP/1.1 Suave parses `multipart/form-data` bodies before any WebPart
-/// runs, so such a body is rebuilt from `request.multiPartFields` and
-/// `request.files` (fields first, then files); files a custom `filePartSink`
-/// stored elsewhere are left out.
+/// With `Globals.readRequestBodiesOnDemand`, the request body is streamed to
+/// the application as the client sent it. Otherwise Suave has parsed a
+/// `multipart/form-data` body over HTTP/1.1 before any WebPart runs, so such a
+/// body is rebuilt from `request.multiPartFields` and `request.files` (fields
+/// first, then files); files a custom `filePartSink` stored elsewhere are left
+/// out.
 let fastCgiWith (options : FastCgiOptions) : WebPart =
   if isNull options.endpoint then invalidArg (nameof options) "The endpoint is required"
   if String.IsNullOrWhiteSpace options.documentRoot then invalidArg (nameof options) "The document root is required"

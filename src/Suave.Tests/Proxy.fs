@@ -656,4 +656,25 @@ let proxyForwardingTests (_ : SuaveConfig) =
       let response = httpClient.PostAsync(front.Value.Url "/upload", form).Result
       let received = response.Content.ReadAsStringAsync().Result
       Expect.isFalse (received.Contains "hello") "the file contents are not available to forward"
+  
+    testCase "with on-demand bodies, multipart uploads are forwarded intact" <| fun _ ->
+      let saved = Globals.readRequestBodiesOnDemand
+      Globals.readRequestBodiesOnDemand <- true
+      try
+        // The upstream reads the forwarded body as an ordinary upload.
+        use parsing =
+          new EphemeralServer(RequestBody.read (fun ctx ->
+            let fields = ctx.request.multiPartFields |> Seq.map (fun (k, v) -> k + "=" + v) |> String.concat ","
+            let files = ctx.request.files |> Seq.map (fun f -> f.fileName + ":" + IO.File.ReadAllText f.tempFilePath) |> String.concat ","
+            Successful.OK (fields + "|" + files) ctx))
+        use forwarding = new EphemeralServer(proxy parsing.Uri)
+        use form = new Net.Http.MultipartFormDataContent()
+        form.Add(new Net.Http.StringContent("hi"), "title")
+        let file = new Net.Http.ByteArrayContent(Encoding.ASCII.GetBytes "hello")
+        file.Headers.ContentType <- Net.Http.Headers.MediaTypeHeaderValue "text/plain"
+        form.Add(file, "file", "hello.txt")
+        let response = httpClient.PostAsync(forwarding.Url "/upload", form).Result
+        Expect.equal (response.Content.ReadAsStringAsync().Result) "title=hi|hello.txt:hello" "forwarded and parsed upstream"
+      finally
+        Globals.readRequestBodiesOnDemand <- saved
   ]

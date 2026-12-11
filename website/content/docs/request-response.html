@@ -185,6 +185,30 @@ let app =
   ]</code></pre>
       </div>
 
+      <h2>Reading Bodies on Demand</h2>
+      <p>By default Suave reads the whole request body before any WebPart runs: form bodies into <code>rawForm</code>, uploads into <code>files</code> and <code>multiPartFields</code> (with the files on disk). So a request that matches no route, or that fails authentication, still costs its whole upload. Set <code>Globals.readRequestBodiesOnDemand</code> before starting the server to read only the request head, and leave the body on the connection until a WebPart asks for it:</p>
+      <div class="code-block">
+        <pre><code>Globals.readRequestBodiesOnDemand &lt;- true
+
+let app =
+  choose [
+    // Read the body only once the client is authenticated.
+    POST &gt;=&gt; path "/upload" &gt;=&gt; authenticated &gt;=&gt; RequestBody.read handleUpload
+    // Stream the body as the client sent it, multipart included.
+    path "/php" &gt;=&gt; FastCgi.fastCgi php root
+    path "/api" &gt;=&gt; Proxy.proxy (Uri "http://backend:5000") ]
+
+startWebServer defaultConfig app</code></pre>
+      </div>
+      <ul>
+        <li><code>RequestBody.read next</code> reads the body as Suave does by default (into <code>rawForm</code>, <code>files</code> and <code>multiPartFields</code>), then runs <code>next</code>. A malformed body is answered with 400, one over <code>maxContentLength</code> with 413, and the connection is closed. A chunked <code>multipart/form-data</code> body, which the default mode refuses with 411, is read too.</li>
+        <li><code>RequestBody.tryStream ctx</code> gives the body's raw bytes as a stream (and its length, None when chunked), for passing it on or processing it as it arrives. <code>FastCgi</code> and <code>Proxy</code> use it, so uploads reach the application or upstream untouched.</li>
+        <li>A client that sent <code>Expect: 100-continue</code> gets its <code>100 Continue</code> only when the body is read, so a refused request never uploads anything.</li>
+        <li>A body no WebPart read is skipped after the response when it is at most <code>Globals.maxUnreadRequestBodyBytes</code> (64 KiB), so the connection carries the next request; a larger one, or one whose client still waits for <code>100 Continue</code>, closes the connection.</li>
+        <li>WebParts that read <code>rawForm</code>, <code>form</code>, <code>formData</code>, <code>files</code> or <code>multiPartFields</code> must be wrapped in <code>RequestBody.read</code> in this mode; otherwise they see an empty body.</li>
+        <li>Over HTTP/2 the body has arrived before the WebParts run and <code>rawForm</code> is always filled; only the parsing of <code>multipart/form-data</code> waits for <code>RequestBody.read</code>.</li>
+      </ul>
+
       <h2>JSON Request/Response</h2>
       <p>Work with JSON using the <code>Suave.Json</code> package (<code>dotnet add package Suave.Json</code>). <code>toJson</code>/<code>fromJson</code> use <code>DataContractJsonSerializer</code>, so mark records with <code>DataContract</code>:</p>
       <div class="code-block">

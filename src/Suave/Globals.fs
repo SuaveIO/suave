@@ -193,6 +193,28 @@ let mutable requestBodyTimeout = TimeSpan.FromSeconds 30.
 /// the process; set it before starting the server. Defaults to 240.
 let mutable minRequestBodyDataRate = 240
 
+/// When true, Suave reads only the head of an HTTP/1.x request before running
+/// the web parts and leaves the body on the connection until a web part asks
+/// for it: `RequestBody.read next` reads it into `rawForm`, `files` and
+/// `multiPartFields` as Suave does by default, then runs `next`, and `RequestBody.tryStream`
+/// hands over its raw bytes. A request that matches no route, or is refused
+/// before its body is needed, then costs no upload, temp files or `100
+/// Continue`. A body no web part read is skipped after the response when it
+/// is at most `maxUnreadRequestBodyBytes`; otherwise the connection is closed.
+/// Over HTTP/2 the body has always arrived before the web parts run, and only
+/// the parsing of `multipart/form-data` waits for `RequestBody.read`.
+///
+/// Web parts that read `rawForm`, `form`, `files` or `multiPartFields` need
+/// wrapping in `RequestBody.read` in this mode. Applies to every server in the
+/// process; set it before starting the server. Defaults to false.
+let mutable readRequestBodiesOnDemand = false
+
+/// With `readRequestBodiesOnDemand`, the largest request body no web part read
+/// that is skipped after the response to keep the connection open. A larger
+/// one, or one whose client waits for `100 Continue`, closes the connection.
+/// Defaults to 64 KiB.
+let mutable maxUnreadRequestBodyBytes = 65536L
+
 /// The most connections a binding serves at once. While it has this many open,
 /// it stops accepting, and new clients wait in the operating system's listen
 /// backlog until one closes. Zero or less means no limit. Applies to every
