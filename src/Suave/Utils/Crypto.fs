@@ -180,13 +180,19 @@ let secretboxOpenAsString keyText cipherText =
 //   * does not compress (compressing data an attacker partly controls before
 //     encrypting it leaks it through the length).
 //
-// Layout: version (1) | IV (16) | AES-256-CBC(expiry ms, 8 bytes big-endian,
-// 0 for none | message) | HMAC-SHA256 over everything before it (32).
+// Layout: version (1) | IV (16) | AES-256-CBC(fields | message) | HMAC-SHA256
+// over everything before it (32). The fields are 8-byte big-endian Unix
+// times in milliseconds: version 2 has the expiry (0 for none); version 3,
+// written by `sealIssued`, has the expiry and when the data was first issued.
 // ---------------------------------------------------------------------------
 
 /// The format version `seal` writes.
 [<Literal>]
 let private SealVersion = 2uy
+
+/// The format version `sealIssued` writes.
+[<Literal>]
+let private SealVersionIssued = 3uy
 
 /// The encryption and MAC keys for `purpose`, derived from `key`.
 let private sealKeys (key : byte []) (purpose : string) =
@@ -195,43 +201,53 @@ let private sealKeys (key : byte []) (purpose : string) =
                    Encoding.UTF8.GetBytes("Suave.Crypto.seal/" + label + "/" + purpose))
   derive "enc", derive "mac"
 
-/// Encrypt and authenticate `msg` for `purpose` with `key` (KeyLength bytes),
-/// valid until `expires` (for ever with None). Open it with `unseal` and the
-/// same key and purpose.
-let seal (key : byte []) (purpose : string) (expires : DateTimeOffset option) (msg : byte []) =
+let private sealFields (key : byte []) (purpose : string) (version : byte) (fields : int64 []) (msg : byte []) =
   if key.Length <> int KeyLength then
     Choice2Of2 (InvalidKeyLength ("key should be " + (KeyLength.ToString()) + " bytes but was " + (key.Length.ToString()) + " bytes"))
   else
     let encKey, macKey = sealKeys key purpose
-    let plain = Array.zeroCreate<byte> (8 + msg.Length)
-    let expiry = match expires with Some e -> e.ToUnixTimeMilliseconds() | None -> 0L
-    Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(Span<byte>(plain, 0, 8), expiry)
-    Array.blit msg 0 plain 8 msg.Length
+    let header = 8 * fields.Length
+    let plain = Array.zeroCreate<byte> (header + msg.Length)
+    fields |> Array.iteri (fun i field -> Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(Span<byte>(plain, 8 * i, 8), field))
+    Array.blit msg 0 plain header msg.Length
     let iv = generateStdIV ()
     use aes = Aes.Create()
     aes.Key <- encKey
     let cipher = aes.EncryptCbc(plain, iv, PaddingMode.PKCS7)
     let macStart = 1 + iv.Length + cipher.Length
     let out = Array.zeroCreate<byte> (macStart + int HMACLength)
-    out.[0] <- SealVersion
+    out.[0] <- version
     Array.blit iv 0 out 1 iv.Length
     Array.blit cipher 0 out (1 + iv.Length) cipher.Length
     let mac = HMACSHA256.HashData(macKey, ReadOnlySpan<byte>(out, 0, macStart))
     Array.blit mac 0 out macStart mac.Length
     Choice1Of2 out
 
-/// Open data sealed by `seal` with the same key and purpose: the message, or
-/// an error when the data is truncated, altered, sealed with another key or
-/// for another purpose, in another format (including `secretbox`'s), or
-/// expired at `now`.
-let unseal (key : byte []) (purpose : string) (now : DateTimeOffset) (sealed : byte []) =
+let private expiryField (expires : DateTimeOffset option) =
+  match expires with Some e -> e.ToUnixTimeMilliseconds() | None -> 0L
+
+/// Encrypt and authenticate `msg` for `purpose` with `key` (KeyLength bytes),
+/// valid until `expires` (for ever with None). Open it with `unseal` and the
+/// same key and purpose.
+let seal (key : byte []) (purpose : string) (expires : DateTimeOffset option) (msg : byte []) =
+  sealFields key purpose SealVersion [| expiryField expires |] msg
+
+/// Like `seal`, and also seals `issued`, when the data was first issued,
+/// which `unsealIssued` returns: what `Cookie.absoluteLifetime` counts from.
+let internal sealIssued (key : byte []) (purpose : string) (expires : DateTimeOffset option) (issued : DateTimeOffset) (msg : byte []) =
+  sealFields key purpose SealVersionIssued [| expiryField expires; issued.ToUnixTimeMilliseconds() |] msg
+
+/// Like `unseal`, and also returns when the data was first issued, for data
+/// `sealIssued` sealed (None for data `seal` sealed).
+let internal unsealIssued (key : byte []) (purpose : string) (now : DateTimeOffset) (sealed : byte []) =
   let ivLength = int IVLength
   let minLength = 1 + ivLength + 16 + int HMACLength // one cipher block at least
   if sealed.Length < minLength then
     Choice2Of2 (TruncatedMessage ("sealed data length was " + sealed.Length.ToString() + " but expected >= " + minLength.ToString()))
-  elif sealed.[0] <> SealVersion then
+  elif sealed.[0] <> SealVersion && sealed.[0] <> SealVersionIssued then
     Choice2Of2 (AlteredOrCorruptMessage "unknown sealed data format")
   else
+    let header = if sealed.[0] = SealVersionIssued then 16 else 8
     let encKey, macKey = sealKeys key purpose
     let macStart = sealed.Length - int HMACLength
     let expected = HMACSHA256.HashData(macKey, ReadOnlySpan<byte>(sealed, 0, macStart))
@@ -244,11 +260,23 @@ let unseal (key : byte []) (purpose : string) (now : DateTimeOffset) (sealed : b
       let plain =
         try aes.DecryptCbc(ReadOnlySpan<byte>(sealed, 1 + ivLength, macStart - 1 - ivLength), ReadOnlySpan<byte>(iv), PaddingMode.PKCS7)
         with :? CryptographicException -> null
-      if isNull plain || plain.Length < 8 then
+      if isNull plain || plain.Length < header then
         Choice2Of2 (AlteredOrCorruptMessage "sealed data does not decrypt")
       else
         let expiry = Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(ReadOnlySpan<byte>(plain, 0, 8))
         if expiry <> 0L && now.ToUnixTimeMilliseconds() >= expiry then
           Choice2Of2 (ExpiredMessage ("sealed data expired at " + DateTimeOffset.FromUnixTimeMilliseconds(expiry).ToString("R")))
         else
-          Choice1Of2 (Array.sub plain 8 (plain.Length - 8))
+          let issued =
+            if header = 16 then Some (DateTimeOffset.FromUnixTimeMilliseconds(Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(ReadOnlySpan<byte>(plain, 8, 8))))
+            else None
+          Choice1Of2 (Array.sub plain header (plain.Length - header), issued)
+
+/// Open data sealed by `seal` with the same key and purpose: the message, or
+/// an error when the data is truncated, altered, sealed with another key or
+/// for another purpose, in another format (including `secretbox`'s), or
+/// expired at `now`.
+let unseal (key : byte []) (purpose : string) (now : DateTimeOffset) (sealed : byte []) =
+  match unsealIssued key purpose now sealed with
+  | Choice1Of2 (msg, _) -> Choice1Of2 msg
+  | Choice2Of2 err -> Choice2Of2 err
