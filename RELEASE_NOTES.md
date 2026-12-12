@@ -1,4 +1,4 @@
-## Unreleased
+## New in v4.3.0 (Released 2026-12-12)
 * New `HTTPSWithSni` binding scheme: one HTTPS binding serves many host names, each with its own certificate. During each TLS handshake a `CertificateSelector` gets the host name the client sent (SNI), or `null` when it sent none, and returns the certificate to present. `HTTPS` with one certificate is unchanged. A `match` on `Protocol` that lists every case now needs one for `HTTPSWithSni`; F# warns where one is missing. See "One binding, many host names" on the Binding & Configuration docs page
 
 ## New in v4.2.0 (Released 2026-12-12)
