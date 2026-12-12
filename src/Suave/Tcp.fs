@@ -48,6 +48,8 @@ let createTransport listenSocket binding cancellationToken : ITransport =
       new TcpTransport(listenSocket, cancellationToken) :> ITransport
   | HTTPS certificate ->
       new SslTransport(listenSocket, certificate, cancellationToken) :> ITransport
+  | HTTPSWithSni certificates ->
+      new SslTransport(listenSocket, certificates, cancellationToken) :> ITransport
 
 let createReader (transport: ITransport) pipe cancellationToken =
   new HttpReader(transport, pipe, cancellationToken)
@@ -274,14 +276,17 @@ let private prepareConnection (acceptedSocket: Socket) (connection: ConnectionFa
         sslTransport.acceptSocket <- acceptedSocket
         sslTransport.networkStream <- new NetworkStream(acceptedSocket, true)
         sslTransport.sslStream <- new SslStream(sslTransport.networkStream, false)
-        let certificate =
-          match runtime.matchedBinding.scheme with
-          | HTTPS cert -> cert
-          | HTTP -> failwith "Expected HTTPS binding for SSL transport"
         let opts =
-          SslTransport.buildServerAuthenticationOptions(
-            certificate, checkCertificateRevocation = false,
-            http2Enabled = runtime.http2Enabled)
+          match runtime.matchedBinding.scheme with
+          | HTTPS certificate ->
+            SslTransport.buildServerAuthenticationOptions(
+              certificate, checkCertificateRevocation = false,
+              http2Enabled = runtime.http2Enabled)
+          | HTTPSWithSni certificates ->
+            SslTransport.buildServerAuthenticationOptions(
+              certificates, checkCertificateRevocation = false,
+              http2Enabled = runtime.http2Enabled)
+          | HTTP -> failwith "Expected HTTPS binding for SSL transport"
         use timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
         timeout.CancelAfter tlsHandshakeTimeout
         do! sslTransport.sslStream.AuthenticateAsServerAsync(opts, timeout.Token)

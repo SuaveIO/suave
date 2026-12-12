@@ -24,12 +24,25 @@ module Runtime =
 
   type MimeTypesMap = string -> MimeType option
 
+  /// Chooses the certificate for each TLS connection from the server name the
+  /// client asked for in the handshake (SNI): one binding can then serve many
+  /// host names, each with its own certificate. The name is null when the
+  /// client sent none. The function runs during every handshake, so look the
+  /// certificate up rather than load it; it must not return null.
+  [<Sealed; AllowNullLiteral>]
+  type CertificateSelector =
+    new : select:(string -> System.Security.Cryptography.X509Certificates.X509Certificate) -> CertificateSelector
+    member Select : serverName:string -> System.Security.Cryptography.X509Certificates.X509Certificate
+
     /// Gets the supported protocols, HTTP and HTTPS with a certificate
   type Protocol =
     /// The HTTP protocol is the core protocol
     | HTTP
     /// The HTTP protocol tunneled in a TLS tunnel
     | HTTPS of System.Security.Cryptography.X509Certificates.X509Certificate
+    /// HTTPS whose certificate is chosen per connection by the server name the
+    /// client asks for (SNI). See `CertificateSelector`.
+    | HTTPSWithSni of CertificateSelector
 
     member secure : bool
 
