@@ -115,7 +115,7 @@ let app =
       </div>
       <p><code>HttpCookie.createKV</code> sets <code>path = Some "/"</code> and <code>httpOnly = true</code>. Browsers only send <code>Secure</code> cookies over HTTPS; most make an exception for <code>http://localhost</code>. <code>Base64Url</code> needs .NET 9 or later.</p>
 
-      <h2>Session Storage Patterns</h2>
+      <h2 id="session-storage">Session Storage Patterns</h2>
       <p>Store session data with in-memory or database backends, keyed by the session id:</p>
       <div class="code-block">
         <pre><code>open System.Collections.Concurrent
@@ -321,6 +321,18 @@ let config =
 
       <h3>Authentication cookies</h3>
       <p><code>Authentication.authenticated</code> stores a session id in the encrypted <code>auth</code> cookie, which <code>Authentication.HttpContext.sessionId</code> reads back. The cookie also records the client IP address and User-Agent of the login request, but Suave does not compare them on later requests, so the cookie is not bound to a client: anyone who obtains it is signed in until it expires. Pass <code>secure = true</code> behind HTTPS and prefer a short <code>MaxAge</code>.</p>
+
+      <h3>How long a sealed cookie lasts</h3>
+      <p>The <code>auth</code> and state cookies carry their expiry inside the encrypted value: the cookie's <code>MaxAge</code>, or <code>Cookie.sessionLifetime</code> (1 day by default) for <code>Session</code> cookies. Every request through <code>authenticate</code> or <code>stateful</code> seals the cookie again with a later expiry, so this is an idle timeout: a session that keeps being used, or a copied cookie that keeps being used, never expires. Set <code>Cookie.absoluteLifetime</code> to end every session that long after it began, however active:</p>
+      <div class="code-block">
+        <pre><code>open System
+open Suave
+
+// Sign users in again at least once a week
+Cookie.absoluteLifetime &lt;- Some (TimeSpan.FromDays 7.)</code></pre>
+      </div>
+      <p>The time a session began is sealed in its cookie, so the limit survives restarts and works across instances that share the server key, with nothing stored on the server. Lowering the limit applies to cookies already issued; a cookie issued before the limit was set counts from its next use. With the limit set, cookies are written in a format earlier Suave versions cannot read, so finish a rolling upgrade before setting it.</p>
+      <p>Signing out (<code>Authentication.deauthenticate</code>) asks the browser to delete its cookies, but cannot invalidate a copy made before. When signing out must end the session everywhere, keep sessions on the server, as in <a href="#session-storage">Session Storage Patterns</a> above, and check the session id on every request.</p>
 
       <h2>CSRF Token Sessions</h2>
       <p>Protect forms with CSRF tokens in sessions:</p>

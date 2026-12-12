@@ -161,19 +161,37 @@ module Cookie =
   /// writes the cookie again, so this is an idle timeout. Defaults to 1 day.
   let mutable sessionLifetime = TimeSpan.FromDays 1.
 
-  /// When a value sealed now for `relativeExpiry` stops opening.
-  let private sealedExpiry (relativeExpiry : CookieLife) =
-    match relativeExpiry with
-    | Session -> Globals.utcNow().Add sessionLifetime
-    | MaxAge ts -> Globals.utcNow().Add ts
+  /// The longest a sealed cookie stays valid after it was first issued, at
+  /// login for `authenticate`, however active the session: every request
+  /// through `cookieState` (and so `authenticate` and `stateful`) seals it
+  /// again with a later expiry, so without this a copied value that keeps
+  /// being used would work for ever. None (the default) sets no limit. A
+  /// cookie issued while this was None counts from when it is next used.
+  let mutable absoluteLifetime : TimeSpan option = None
 
-  /// The cookie's value is sealed (`Crypto.seal`) for the cookie's name with
-  /// keys derived from `serverKey`, and expires with the cookie: a value
-  /// copied from another cookie, or kept after it expired, does not open.
-  let generateCookies serverKey cookieName relativeExpiry secure plainData =
+  /// When a value issued at `issued` and sealed now for `relativeExpiry`
+  /// stops opening.
+  let private sealedExpiry (relativeExpiry : CookieLife) (issued : DateTimeOffset) =
+    let sliding =
+      match relativeExpiry with
+      | Session -> Globals.utcNow().Add sessionLifetime
+      | MaxAge ts -> Globals.utcNow().Add ts
+    match absoluteLifetime with
+    | Some lifetime when issued.Add lifetime < sliding -> issued.Add lifetime
+    | _ -> sliding
+
+  /// `generateCookies` for a value first issued at `issued`.
+  let private generateCookiesIssued serverKey cookieName relativeExpiry secure (issued : DateTimeOffset) plainData =
     let enc, _ = Bytes.cookieEncoding
+    let expires = Some (sealedExpiry relativeExpiry issued)
+    // The time of issue is only sealed when it is needed, so that otherwise
+    // the cookie stays in the format earlier versions read.
+    let sealedData =
+      match absoluteLifetime with
+      | Some _ -> Crypto.sealIssued serverKey cookieName expires issued plainData
+      | None -> Crypto.seal serverKey cookieName expires plainData
 
-    match Crypto.seal serverKey cookieName (Some (sealedExpiry relativeExpiry)) plainData with
+    match sealedData with
     | Choice1Of2 cookieData ->
       let encodedData = enc cookieData
       { HttpCookie.createKV cookieName encodedData
@@ -184,9 +202,16 @@ module Cookie =
     | Choice2Of2 err ->
       failwith $"Suave internal error on encryption {err}"
 
-  /// Tries to read the cookie by `cookieName` from the mapping of cookie-name
-  /// to cookie. If it exists, it is decrypted with the `cryptoKey`.
-  let readCookies key cookieName (cookies : Map<string, HttpCookie>) =
+  /// The cookie's value is sealed (`Crypto.seal`) for the cookie's name with
+  /// keys derived from `serverKey`, and expires with the cookie: a value
+  /// copied from another cookie, or kept after it expired, does not open.
+  /// With `absoluteLifetime`, it also expires that long after now.
+  let generateCookies serverKey cookieName relativeExpiry secure plainData =
+    generateCookiesIssued serverKey cookieName relativeExpiry secure (Globals.utcNow()) plainData
+
+  /// `readCookies`, with when the value was first issued, if it was sealed
+  /// with that. A value past `absoluteLifetime` is expired.
+  let private readCookiesIssued key cookieName (cookies : Map<string, HttpCookie>) =
     let _, dec = Bytes.cookieEncoding
     match Map.tryFind cookieName cookies with
     | None -> Choice2Of2 (NoCookieFound cookieName)
@@ -198,30 +223,42 @@ module Cookie =
       | None ->
         Choice2Of2 (DecryptionError (Crypto.AlteredOrCorruptMessage "the cookie value is not valid cookie encoding"))
       | Some cipherData ->
-        cipherData
-        |> Crypto.unseal key cookieName (Globals.utcNow())
-        |> Choice.mapSnd DecryptionError
-        |> Choice.map (fun plainText -> cookie, plainText)
+        let now = Globals.utcNow()
+        match Crypto.unsealIssued key cookieName now cipherData with
+        | Choice2Of2 err -> Choice2Of2 (DecryptionError err)
+        | Choice1Of2 (plainText, issued) ->
+          match absoluteLifetime, issued with
+          | Some lifetime, Some issued when now >= issued.Add lifetime ->
+            Choice2Of2 (DecryptionError (Crypto.ExpiredMessage ("the session began at " + issued.ToString("R") + " and has passed Cookie.absoluteLifetime")))
+          | _ ->
+            Choice1Of2 (cookie, plainText, issued)
+
+  /// Tries to read the cookie by `cookieName` from the mapping of cookie-name
+  /// to cookie. If it exists, it is decrypted with the `cryptoKey`.
+  let readCookies key cookieName (cookies : Map<string, HttpCookie>) =
+    readCookiesIssued key cookieName cookies
+    |> Choice.map (fun (cookie, plainText, _) -> cookie, plainText)
 
   let refreshCookies expiry cookie : WebPart =
     slidingExpiry expiry cookie ||> setPair
 
   let updateCookies (csctx : CookiesState) fPlainText : WebPart =
     context (fun ctx ->
-      let plainText =
-        match readCookies csctx.serverKey csctx.cookieName ctx.response.cookies with
-        | Choice1Of2 (_, plainText) ->
+      let plainText, issued =
+        match readCookiesIssued csctx.serverKey csctx.cookieName ctx.response.cookies with
+        | Choice1Of2 (_, plainText, issued) ->
           //debug "Existing cookie"
-          fPlainText (Some plainText)
+          fPlainText (Some plainText), issued
 
         | Choice2Of2 _ ->
           //debug "First time"
-          fPlainText None
+          fPlainText None, None
 
       // Since the contents will completely change every write, we simply re-generate the cookie
-      generateCookies csctx.serverKey csctx.cookieName
-                       csctx.relativeExpiry csctx.secure
-                       plainText
+      generateCookiesIssued csctx.serverKey csctx.cookieName
+                            csctx.relativeExpiry csctx.secure
+                            (issued |> Option.defaultWith Globals.utcNow)
+                            plainText
       ||> setPair
       >=> Writers.setUserData csctx.userStateKey plainText)
 
@@ -232,21 +269,23 @@ module Cookie =
                    (fSuccess : WebPart)
                    : WebPart =
     context (fun ctx ->
-      let setCookies plainText =
+      let setCookiesIssued issued plainText =
         let httpCookie, clientCookie =
-          generateCookies csctx.serverKey csctx.cookieName
-                          csctx.relativeExpiry csctx.secure
-                          plainText
+          generateCookiesIssued csctx.serverKey csctx.cookieName
+                                csctx.relativeExpiry csctx.secure
+                                issued plainText
 
         setPair httpCookie clientCookie
           >=> Writers.setUserData csctx.userStateKey plainText
+      let setCookies plainText = setCookiesIssued (Globals.utcNow()) plainText
 
-      match readCookies csctx.serverKey csctx.cookieName ctx.request.cookies with
-      | Choice1Of2 (_, plainText) ->
+      match readCookiesIssued csctx.serverKey csctx.cookieName ctx.request.cookies with
+      | Choice1Of2 (_, plainText, issued) ->
         // Sealed again rather than only re-sent, so the expiry inside the
         // value slides with the cookie's (and the Secure flag comes from the
-        // state: clients never send it back).
-        setCookies plainText >=> fSuccess
+        // state: clients never send it back). The time of issue is kept, so
+        // `absoluteLifetime` counts from the start of the session.
+        setCookiesIssued (issued |> Option.defaultWith Globals.utcNow) plainText >=> fSuccess
 
       | Choice2Of2 (NoCookieFound _) ->
         match noCookie () with

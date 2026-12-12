@@ -718,3 +718,74 @@ let cookieSealing (cfg : SuaveConfig) =
       | Some line -> Expect.isFalse (line.Contains auth.value) "a newly sealed value, not the same one"
       | None -> failtest "the cookie should be written again"
   ]
+
+[<Tests>]
+let absoluteLifetime (_ : SuaveConfig) =
+  let key = Crypto.generateStdKey ()
+  let t0 = DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero)
+  let at (time : TimeSpan) = t0.Add time
+  let minutes (m : float) = TimeSpan.FromMinutes m
+  /// Run `f` with the clock at `time` and `Suave.Cookie.absoluteLifetime` at `lifetime`.
+  let run (lifetime : TimeSpan option) (time : TimeSpan) f =
+    let clock, previous = Globals.utcNow, Suave.Cookie.absoluteLifetime
+    Globals.utcNow <- (fun () -> at time)
+    Suave.Cookie.absoluteLifetime <- lifetime
+    try f ()
+    finally
+      Globals.utcNow <- clock
+      Suave.Cookie.absoluteLifetime <- previous
+  let issue lifetime time relativeExpiry =
+    run lifetime time (fun () -> fst (Cookie.generateCookies key "auth" relativeExpiry false (Text.Encoding.UTF8.GetBytes "session")))
+  /// The cookie `cookieState` writes back for a request that carries `cookie`.
+  let refresh lifetime time relativeExpiry (cookie : HttpCookie) =
+    run lifetime time (fun () ->
+      let state = Cookie.CookiesState.create key "auth" "auth-state" relativeExpiry false
+      let request = { HttpRequest.empty with headers = Collections.Generic.List<string * string>([ "cookie", "auth=" + cookie.value ]) }
+      let app = Cookie.cookieState state (fun () -> failtest "the cookie should be read") (fun e -> failtestf "the cookie should open: %A" e) succeed
+      match Async.RunSynchronously (app { HttpContext.empty with request = request; userState = Collections.Generic.Dictionary() }) with
+      | Some ctx ->
+        ctx.response.headers
+        |> List.pick (fun (name, value) ->
+            if name.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) && value.StartsWith "auth=" then Some (Suave.Cookie.parseResultCookie value)
+            else None)
+      | None -> failtest "cookieState should succeed")
+  let opens lifetime time (cookie : HttpCookie) =
+    run lifetime time (fun () ->
+      match Cookie.readCookies key "auth" (Map.ofList [ "auth", cookie ]) with
+      | Choice1Of2 _ -> true
+      | Choice2Of2 (Cookie.DecryptionError (Crypto.ExpiredMessage _)) -> false
+      | other -> failtestf "expected the cookie to open or be expired, got %A" other)
+  let hour = Some (TimeSpan.FromHours 1.)
+  let halfHour = Cookie.MaxAge (minutes 30.)
+
+  testSequenced <| testList "cookie absolute lifetime" [
+    testCase "a session ends absoluteLifetime after it began, however active" <| fun _ ->
+      let mutable cookie = issue hour TimeSpan.Zero halfHour
+      for m in [ 20.; 40.; 55. ] do
+        cookie <- refresh hour (minutes m) halfHour cookie
+      Expect.isTrue (opens hour (minutes 59.) cookie) "within the lifetime"
+      Expect.isFalse (opens hour (minutes 61.) cookie) "past the lifetime, although refreshed 6 minutes ago"
+
+    testCase "without absoluteLifetime an active session does not end, and the cookie keeps its format" <| fun _ ->
+      let mutable cookie = issue None TimeSpan.Zero halfHour
+      for m in 1. .. 9. do
+        cookie <- refresh None (minutes (20. * m)) halfHour cookie
+      Expect.isTrue (opens None (minutes 190.) cookie) "three hours on"
+      let raw = Convert.FromBase64String(cookie.value.Replace('_', '+').Replace('!', '/').Replace('$', '='))
+      Expect.equal raw.[0] 2uy "the format earlier versions read"
+
+    testCase "a cookie issued before absoluteLifetime was set counts from its next use" <| fun _ ->
+      let day = Cookie.MaxAge (TimeSpan.FromDays 1.)
+      let old = issue None TimeSpan.Zero day
+      Expect.isTrue (opens hour (minutes 300.) old) "still opens"
+      let first = refresh hour (minutes 300.) day old
+      let later = refresh hour (minutes 350.) day first
+      Expect.isTrue (opens hour (minutes 359.) later) "within an hour of its first use"
+      Expect.isFalse (opens hour (minutes 361.) later) "an hour after its first use"
+
+    testCase "lowering absoluteLifetime applies to cookies already issued" <| fun _ ->
+      let day = Cookie.MaxAge (TimeSpan.FromDays 1.)
+      let cookie = issue (Some (TimeSpan.FromHours 10.)) TimeSpan.Zero day
+      Expect.isTrue (opens (Some (TimeSpan.FromHours 10.)) (minutes 120.) cookie) "within ten hours"
+      Expect.isFalse (opens hour (minutes 120.) cookie) "past the new one hour"
+  ]

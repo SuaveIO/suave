@@ -29,6 +29,15 @@ module Cookie =
   /// `cookieState` writes it again). Defaults to 1 day.
   val mutable sessionLifetime : TimeSpan
 
+  /// The longest a sealed cookie stays valid after it was first issued (at
+  /// login, for `Authentication.authenticate`), however active the session.
+  /// Each request through `cookieState` (and so `authenticate` and
+  /// `stateful`) seals the cookie again with a later expiry, so without this
+  /// a copied value that keeps being used works for ever. None (the default)
+  /// sets no limit; lowering it applies to cookies already issued. A cookie
+  /// issued while this was None counts from when it is next used.
+  val mutable absoluteLifetime : TimeSpan option
+
   /// Parse the cookie's name and data in the string into a dictionary.
   val parseCookies : cookieString:string -> HttpCookie list
 
@@ -72,7 +81,8 @@ module Cookie =
   /// Generate one server-side cookie, and another client-side cookie with
   /// name "${server-side-name}-client". The server-side cookie's value is
   /// sealed (`Crypto.seal`) for its name and expires with it: `MaxAge` from
-  /// now, `Session` after `sessionLifetime`.
+  /// now, `Session` after `sessionLifetime`, and no later than
+  /// `absoluteLifetime` from now when that is set.
   val generateCookies : serverKey:ServerKey
                       -> cookieName:string
                       -> relativeExpiry:CookieLife
