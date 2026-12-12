@@ -1,4 +1,4 @@
-## Unreleased
+## New in v4.2.0 (Released 2026-12-12)
 * New `Cookie.absoluteLifetime` (off by default): the longest a sealed cookie (`Authentication.authenticate`, `State.CookieStateStore.stateful`) stays valid after the session began, however active. Each request re-seals the cookie with a later expiry, so `MaxAge` and `Cookie.sessionLifetime` are idle timeouts, and a copied cookie that keeps being used never expired. The time the session began is sealed in the cookie, so the limit survives restarts and needs no server-side storage. Lowering it applies to cookies already issued, and a cookie issued before it was set counts from its next use. With it set, cookies are written in a new sealed format (version 3) that earlier versions cannot read; `Crypto.unseal` opens both. Unset, cookies are written exactly as before. This limits how long a stolen cookie works, but signing out still cannot revoke one; the sessions docs page describes keeping sessions on the server for that
 
 ## New in v4.1.1 (Released 2026-12-11)
