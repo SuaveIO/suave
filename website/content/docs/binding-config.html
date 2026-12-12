@@ -138,6 +138,32 @@ let main argv =
   0</code></pre>
       </div>
 
+      <h3 id="sni">One binding, many host names (SNI)</h3>
+      <p>To serve several host names on one port, each with its own certificate, bind with <code>HTTPSWithSni</code>. During every TLS handshake Suave asks a <code>CertificateSelector</code> for the certificate of the host name the client sent (Server Name Indication). The name is <code>null</code> when the client sent none, as when it connects by IP address.</p>
+      <div class="code-block">
+        <pre><code>open System.Collections.Concurrent
+open System.Security.Cryptography.X509Certificates
+open Suave
+
+// Certificates by host name, which can change while the server runs
+// (say, as new certificates are issued).
+let certificates = ConcurrentDictionary&lt;string, X509Certificate&gt;()
+let fallback = X509CertificateLoader.LoadPkcs12FromFile("./default.pfx", "password")
+
+let select (serverName : string) : X509Certificate =
+  match serverName with
+  | null -&gt; fallback
+  | name -&gt;
+    match certificates.TryGetValue name with
+    | true, certificate -&gt; certificate
+    | _ -&gt; fallback
+
+let config =
+  { defaultConfig with
+      bindings = [ HttpBinding.createSimple (HTTPSWithSni (CertificateSelector select)) "0.0.0.0" 443 ] }</code></pre>
+      </div>
+      <p>The selector runs during every handshake: keep it to a lookup, and never return <code>null</code>.</p>
+
       <h2>Multiple Bindings</h2>
       <p>Listen on multiple ports and protocols:</p>
       <div class="code-block">

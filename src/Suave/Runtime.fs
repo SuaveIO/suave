@@ -35,19 +35,24 @@ module Runtime =
 
   type MimeTypesMap = string -> MimeType option
 
+  [<Sealed; AllowNullLiteral>]
+  type CertificateSelector(select : string -> System.Security.Cryptography.X509Certificates.X509Certificate) =
+    member _.Select(serverName : string) = select serverName
+
   type Protocol =
     | HTTP
     | HTTPS of System.Security.Cryptography.X509Certificates.X509Certificate
+    | HTTPSWithSni of CertificateSelector
 
     member x.secure =
       match x with
       | HTTP    -> false
-      | HTTPS _ -> true
+      | HTTPS _ | HTTPSWithSni _ -> true
 
     override x.ToString() =
       match x with
       | HTTP    -> "http"
-      | HTTPS _ -> "https"
+      | HTTPS _ | HTTPSWithSni _ -> "https"
 
   type Host = string
 

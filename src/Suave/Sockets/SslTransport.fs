@@ -11,8 +11,10 @@ open System.Threading.Tasks
 open System.IO
 open Suave
 
+/// A TLS transport. `certificates` gives the certificate for the server name
+/// a client asks for (SNI); a transport made with one certificate always uses it.
 [<AllowNullLiteral>]
-type SslTransport(listenSocket: Socket, certificate: X509Certificate, cancellationToken: CancellationToken) =
+type SslTransport(listenSocket: Socket, certificates: CertificateSelector, cancellationToken: CancellationToken) =
 
   [<DefaultValue>]
   val mutable acceptSocket: Socket
@@ -49,6 +51,22 @@ type SslTransport(listenSocket: Socket, certificate: X509Certificate, cancellati
   static let alpnProtocolsHttp11Only =
     ResizeArray<SslApplicationProtocol>([| SslApplicationProtocol.Http11 |])
 
+  /// The handshake options common to every binding; the certificate is set by the caller.
+  static let baseOptions (checkCertificateRevocation: bool) (http2Enabled: bool) =
+    let opts = SslServerAuthenticationOptions()
+    opts.ClientCertificateRequired <- false
+    opts.EnabledSslProtocols <- SslProtocols.Tls12 ||| SslProtocols.Tls13
+    opts.CertificateRevocationCheckMode <-
+      if checkCertificateRevocation then X509RevocationMode.Online
+      else X509RevocationMode.NoCheck
+    opts.ApplicationProtocols <-
+      if http2Enabled then alpnProtocols else alpnProtocolsHttp11Only
+    opts
+
+  /// A TLS transport that always presents `certificate`.
+  new(listenSocket: Socket, certificate: X509Certificate, cancellationToken: CancellationToken) =
+    SslTransport(listenSocket, CertificateSelector(fun _ -> certificate), cancellationToken)
+
   /// Build the server authentication options used for every TLS handshake on
   /// this transport. Centralised so the handshake in `Tcp.prepareConnection`
   /// and `SslTransport.accept` stay in sync.
@@ -61,15 +79,18 @@ type SslTransport(listenSocket: Socket, certificate: X509Certificate, cancellati
   /// ALPN, so clients never negotiate HTTP/2 on this connection.
   static member buildServerAuthenticationOptions
       (certificate: X509Certificate, checkCertificateRevocation: bool, http2Enabled: bool) =
-    let opts = SslServerAuthenticationOptions()
+    let opts = baseOptions checkCertificateRevocation http2Enabled
     opts.ServerCertificate <- certificate
-    opts.ClientCertificateRequired <- false
-    opts.EnabledSslProtocols <- SslProtocols.Tls12 ||| SslProtocols.Tls13
-    opts.CertificateRevocationCheckMode <-
-      if checkCertificateRevocation then X509RevocationMode.Online
-      else X509RevocationMode.NoCheck
-    opts.ApplicationProtocols <-
-      if http2Enabled then alpnProtocols else alpnProtocolsHttp11Only
+    opts
+
+  /// As above, choosing the certificate during each handshake from the server
+  /// name the client sent (SNI).
+  static member buildServerAuthenticationOptions
+      (certificates: CertificateSelector, checkCertificateRevocation: bool, http2Enabled: bool) =
+    let opts = baseOptions checkCertificateRevocation http2Enabled
+    opts.ServerCertificateSelectionCallback <-
+      ServerCertificateSelectionCallback(fun _ serverName ->
+        certificates.Select(if String.IsNullOrEmpty serverName then null else serverName))
     opts
 
   let shutdownSocket (acceptSocket: Socket) =
@@ -115,7 +136,7 @@ type SslTransport(listenSocket: Socket, certificate: X509Certificate, cancellati
         // Perform SSL handshake (with ALPN advertising h2, http/1.1).
         let opts =
           SslTransport.buildServerAuthenticationOptions(
-            certificate, checkCertificateRevocation = true)
+            certificates, checkCertificateRevocation = true, http2Enabled = true)
         do! this.sslStream.AuthenticateAsServerAsync(opts, cancellationToken)
         this.negotiatedApplicationProtocol <- this.sslStream.NegotiatedApplicationProtocol
         

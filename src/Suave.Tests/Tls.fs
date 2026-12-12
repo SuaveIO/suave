@@ -19,18 +19,20 @@ open Suave
 
 /// A self-signed, in-memory certificate for the TLS binding (the shipped
 /// `suave.p12` is SHA-1/1024-bit and modern OpenSSL rejects it).
-let private createTestCertificate () =
+let private createCertificateFor (name : string) =
   use rsa = RSA.Create 2048
   let req =
-    CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+    CertificateRequest("CN=" + name, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
   let sanBuilder = SubjectAlternativeNameBuilder()
   sanBuilder.AddIpAddress IPAddress.Loopback
-  sanBuilder.AddDnsName "localhost"
+  sanBuilder.AddDnsName name
   req.CertificateExtensions.Add(sanBuilder.Build())
   let cert =
     req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes -5.0, DateTimeOffset.UtcNow.AddHours 1.0)
   // Round-trip through PKCS#12 so the private key handle survives on every OS.
   X509CertificateLoader.LoadPkcs12(cert.Export X509ContentType.Pkcs12, (null : string))
+
+let private createTestCertificate () = createCertificateFor "localhost"
 
 let private freePort () =
   let listener = new TcpListener(IPAddress.Loopback, 0)
@@ -39,13 +41,13 @@ let private freePort () =
   listener.Stop()
   port
 
-/// Run `body` against an HTTPS server on an ephemeral loopback port.
-let private withHttpsServer (handshakeTimeout : TimeSpan) (body : int -> unit) =
+/// Run `body` against a server with the given TLS scheme on an ephemeral loopback port.
+let private withTlsServer (scheme : Protocol) (handshakeTimeout : TimeSpan) (body : int -> unit) =
   let port = freePort ()
   use cts = new CancellationTokenSource()
   let config =
     { defaultConfig with
-        bindings = [ HttpBinding.create (HTTPS (createTestCertificate ())) IPAddress.Loopback (uint16 port) ]
+        bindings = [ HttpBinding.create scheme IPAddress.Loopback (uint16 port) ]
         cancellationToken = cts.Token }
   // A process-wide setting; the suite runs sequenced, so restore it afterwards.
   let previousTimeout = Tcp.tlsHandshakeTimeout
@@ -59,10 +61,15 @@ let private withHttpsServer (handshakeTimeout : TimeSpan) (body : int -> unit) =
     try serverTask.Wait(TimeSpan.FromSeconds 5.0) |> ignore with _ -> ()
     Tcp.tlsHandshakeTimeout <- previousTimeout
 
-/// Make one HTTPS request, accepting the self-signed certificate, and return
-/// the raw response. Every socket operation is bounded so a stuck server fails
-/// the test instead of hanging the run.
-let private getTls (port : int) : string =
+/// Run `body` against an HTTPS server with one certificate on an ephemeral loopback port.
+let private withHttpsServer (handshakeTimeout : TimeSpan) (body : int -> unit) =
+  withTlsServer (HTTPS (createTestCertificate ())) handshakeTimeout body
+
+/// Make one HTTPS request for `serverName`, accepting any certificate, and
+/// return the certificate's subject and the raw response. An empty name sends
+/// no SNI. Every socket operation is bounded so a stuck server fails the test
+/// instead of hanging the run.
+let private getTlsFor (serverName : string) (port : int) : string * string =
   use client = new TcpClient()
   client.ReceiveTimeout <- 10000
   client.SendTimeout <- 10000
@@ -70,10 +77,12 @@ let private getTls (port : int) : string =
   use ssl =
     new SslStream(client.GetStream(), false, RemoteCertificateValidationCallback(fun _ _ _ _ -> true))
   let opts = SslClientAuthenticationOptions()
-  opts.TargetHost <- "localhost"
+  opts.TargetHost <- serverName
   opts.EnabledSslProtocols <- SslProtocols.Tls12 ||| SslProtocols.Tls13
   ssl.AuthenticateAsClient opts
-  let req = Encoding.ASCII.GetBytes "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+  let subject = ssl.RemoteCertificate.Subject
+  let host = if serverName = "" then "localhost" else serverName
+  let req = Encoding.ASCII.GetBytes(sprintf "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" host)
   ssl.Write(req, 0, req.Length)
   ssl.Flush()
   use ms = new MemoryStream()
@@ -83,7 +92,9 @@ let private getTls (port : int) : string =
     let n = ssl.Read(buf, 0, buf.Length)
     if n <= 0 then reading <- false
     else ms.Write(buf, 0, n)
-  Encoding.ASCII.GetString(ms.ToArray())
+  subject, Encoding.ASCII.GetString(ms.ToArray())
+
+let private getTls (port : int) : string = getTlsFor "localhost" port |> snd
 
 /// `getTls`, failing if it does not finish within `limit`.
 let private getTlsWithin (limit : TimeSpan) (port : int) =
@@ -143,4 +154,25 @@ let tlsTests (_ : SuaveConfig) =
         for _ in 1 .. 5 do
           let response = getTlsWithin (TimeSpan.FromSeconds 5.0) port
           Expect.stringStarts response "HTTP/1.1 200" "the binding still serves requests"
+
+    testCase "an SNI binding presents the certificate for the name the client asks for" <| fun _ ->
+      let byName =
+        dict [ "a.test", createCertificateFor "a.test"
+               "b.test", createCertificateFor "b.test" ]
+      let fallback = createCertificateFor "localhost"
+      let names = Collections.Concurrent.ConcurrentQueue<string>()
+      let select (name : string) : X509Certificate =
+        names.Enqueue(if isNull name then "<none>" else name)
+        match name with
+        | null -> fallback :> X509Certificate
+        | name when byName.ContainsKey name -> byName.[name] :> X509Certificate
+        | _ -> fallback :> X509Certificate
+      withTlsServer (HTTPSWithSni (CertificateSelector select)) (TimeSpan.FromSeconds 10.0) <| fun port ->
+        for name in [ "a.test"; "b.test" ] do
+          let subject, response = getTlsFor name port
+          Expect.equal subject ("CN=" + name) (sprintf "the certificate for %s" name)
+          Expect.stringStarts response "HTTP/1.1 200" (sprintf "%s is served" name)
+        Expect.equal (fst (getTlsFor "unknown.test" port)) "CN=localhost" "an unknown name gets the fallback"
+        Expect.equal (fst (getTlsFor "" port)) "CN=localhost" "no SNI gets the fallback"
+        Expect.contains names "<none>" "the selector is told when no name was sent"
   ]
