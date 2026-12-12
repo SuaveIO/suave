@@ -464,9 +464,12 @@ let fastCgiSpawnTests (_ : SuaveConfig) =
         let mutable current = pidOf client url
         for _ in 1 .. 3 do
           let first = current
-          poolLog.Enqueue(sprintf "worker reports pid %d; pool pids %A" first pool.ProcessIds)
-          (Diagnostics.Process.GetProcessById first).Kill()
-          Expect.isTrue (exited first) "killed"
+          // Wait on the handle the kill used: on Windows, looking the process
+          // up again can fail while it is still exiting and its port still
+          // accepts connections.
+          use worker = Diagnostics.Process.GetProcessById first
+          worker.Kill()
+          Expect.isTrue (worker.WaitForExit 5000) "killed"
           current <- pidOf client url
           Expect.notEqual current first "a new worker answers")
 

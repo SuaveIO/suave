@@ -896,22 +896,17 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
         | Some (w, endpoint, proc) ->
           let socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
           let mutable connected = false
-          let hasExited () = try proc.HasExited with _ -> true
-          let stopUsing () = lock gate (fun () -> if obj.ReferenceEquals(w.proc, proc) then w.endpoint <- None)
           try
             try
               do! socket.ConnectAsync(endpoint, ct)
-              // Windows can still accept a connection on the port of a worker
-              // that has just exited, and resets it on the first write.
-              if hasExited () then stopUsing ()
-              else
-                socket.NoDelay <- true
-                result <- new LeasedStream(new NetworkStream(socket, true), release w proc)
-                connected <- true
+              socket.NoDelay <- true
+              result <- new LeasedStream(new NetworkStream(socket, true), release w proc)
+              connected <- true
             with :? SocketException when failures < workers.Length ->
               // The worker may have just exited: stop using it until it is
               // restarted, and try another.
-              if hasExited () then stopUsing ()
+              if (try proc.HasExited with _ -> true) then
+                lock gate (fun () -> if obj.ReferenceEquals(w.proc, proc) then w.endpoint <- None)
               else failures <- failures + 1
           finally
             if not connected then
