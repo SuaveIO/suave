@@ -748,6 +748,11 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
 
   let grow (backoff : TimeSpan) = TimeSpan.FromMilliseconds(min 5000. (backoff.TotalMilliseconds * 2.))
 
+  /// Refused connections a request tries again, 50 ms apart, once it has
+  /// tried every worker: about a second for a worker's process to be seen
+  /// to exit, before the request fails.
+  let connectRetries = 20
+
   /// Start `w`'s process and wait until it listens. False when it does not
   /// in time; it is then killed, and its exit schedules another try.
   let rec start (w : Worker) =
@@ -896,22 +901,29 @@ type FastCgiPool internal (options : FastCgiProcessOptions) =
         | Some (w, endpoint, proc) ->
           let socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
           let mutable connected = false
+          let mutable wait = false
           try
             try
               do! socket.ConnectAsync(endpoint, ct)
               socket.NoDelay <- true
               result <- new LeasedStream(new NetworkStream(socket, true), release w proc)
               connected <- true
-            with :? SocketException when failures < workers.Length ->
+            with :? SocketException when failures < workers.Length + connectRetries ->
               // The worker may have just exited: stop using it until it is
-              // restarted, and try another.
+              // restarted, and try another. Nothing was sent, so trying again
+              // is safe. Outside Windows the process is the `sh` wrapper,
+              // which outlives a worker that died by a few milliseconds: once
+              // every worker has been tried, wait a little between tries.
               if (try proc.HasExited with _ -> true) then
                 lock gate (fun () -> if obj.ReferenceEquals(w.proc, proc) then w.endpoint <- None)
-              else failures <- failures + 1
+              else
+                failures <- failures + 1
+                wait <- failures >= workers.Length
           finally
             if not connected then
               socket.Dispose()
               release w proc ()
+          if wait then do! Task.Delay(50, ct)
       return result
     }
 
