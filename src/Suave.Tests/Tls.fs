@@ -175,4 +175,14 @@ let tlsTests (_ : SuaveConfig) =
         Expect.equal (fst (getTlsFor "unknown.test" port)) "CN=localhost" "an unknown name gets the fallback"
         Expect.equal (fst (getTlsFor "" port)) "CN=localhost" "no SNI gets the fallback"
         Expect.contains names "<none>" "the selector is told when no name was sent"
+
+    testCase "a certificate's handshake context is built once, and a renewed certificate gets its own" <| fun _ ->
+      let first = createCertificateFor "a.test"
+      let context = Sockets.SslTransport.certificateContext first
+      Expect.isTrue (obj.ReferenceEquals(context, Sockets.SslTransport.certificateContext first)) "reused for the same certificate"
+      Expect.equal context.TargetCertificate.Thumbprint first.Thumbprint "for that certificate"
+      let renewed = createCertificateFor "a.test"
+      let other = Sockets.SslTransport.certificateContext renewed
+      Expect.isFalse (obj.ReferenceEquals(context, other)) "a new certificate object, a new context"
+      Expect.equal other.TargetCertificate.Thumbprint renewed.Thumbprint "for the renewed certificate"
   ]

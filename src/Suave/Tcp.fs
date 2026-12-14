@@ -276,20 +276,22 @@ let private prepareConnection (acceptedSocket: Socket) (connection: ConnectionFa
         sslTransport.acceptSocket <- acceptedSocket
         sslTransport.networkStream <- new NetworkStream(acceptedSocket, true)
         sslTransport.sslStream <- new SslStream(sslTransport.networkStream, false)
-        let opts =
-          match runtime.matchedBinding.scheme with
-          | HTTPS certificate ->
+        use timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+        timeout.CancelAfter tlsHandshakeTimeout
+        match runtime.matchedBinding.scheme with
+        | HTTPS certificate ->
+          let opts =
             SslTransport.buildServerAuthenticationOptions(
               certificate, checkCertificateRevocation = false,
               http2Enabled = runtime.http2Enabled)
-          | HTTPSWithSni certificates ->
-            SslTransport.buildServerAuthenticationOptions(
+          do! sslTransport.sslStream.AuthenticateAsServerAsync(opts, timeout.Token)
+        | HTTPSWithSni certificates ->
+          let select =
+            SslTransport.serverOptionsSelection(
               certificates, checkCertificateRevocation = false,
               http2Enabled = runtime.http2Enabled)
-          | HTTP -> failwith "Expected HTTPS binding for SSL transport"
-        use timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
-        timeout.CancelAfter tlsHandshakeTimeout
-        do! sslTransport.sslStream.AuthenticateAsServerAsync(opts, timeout.Token)
+          do! sslTransport.sslStream.AuthenticateAsServerAsync(select, null, timeout.Token)
+        | HTTP -> failwith "Expected HTTPS binding for SSL transport"
         sslTransport.negotiatedApplicationProtocol <-
           sslTransport.sslStream.NegotiatedApplicationProtocol
     | _ -> ()

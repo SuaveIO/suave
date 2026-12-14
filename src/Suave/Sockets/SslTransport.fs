@@ -63,6 +63,14 @@ type SslTransport(listenSocket: Socket, certificates: CertificateSelector, cance
       if http2Enabled then alpnProtocols else alpnProtocolsHttp11Only
     opts
 
+  /// One certificate context per certificate. Without a context SslStream
+  /// builds one, certificate chain included, on every handshake: most of the
+  /// CPU a new TLS connection costs. Keyed by the certificate object, so a
+  /// renewed certificate (a new object) gets its own context, and a context
+  /// goes away with its certificate.
+  static let contexts =
+    System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate, SslStreamCertificateContext>()
+
   /// A TLS transport that always presents `certificate`.
   new(listenSocket: Socket, certificate: X509Certificate, cancellationToken: CancellationToken) =
     SslTransport(listenSocket, CertificateSelector(fun _ -> certificate), cancellationToken)
@@ -80,11 +88,12 @@ type SslTransport(listenSocket: Socket, certificates: CertificateSelector, cance
   static member buildServerAuthenticationOptions
       (certificate: X509Certificate, checkCertificateRevocation: bool, http2Enabled: bool) =
     let opts = baseOptions checkCertificateRevocation http2Enabled
-    opts.ServerCertificate <- certificate
+    opts.ServerCertificateContext <- SslTransport.certificateContext certificate
     opts
 
   /// As above, choosing the certificate during each handshake from the server
-  /// name the client sent (SNI).
+  /// name the client sent (SNI). Each handshake builds the certificate's
+  /// context again: `serverOptionsSelection` avoids that.
   static member buildServerAuthenticationOptions
       (certificates: CertificateSelector, checkCertificateRevocation: bool, http2Enabled: bool) =
     let opts = baseOptions checkCertificateRevocation http2Enabled
@@ -92,6 +101,26 @@ type SslTransport(listenSocket: Socket, certificates: CertificateSelector, cance
       ServerCertificateSelectionCallback(fun _ serverName ->
         certificates.Select(if String.IsNullOrEmpty serverName then null else serverName))
     opts
+
+  /// The context SslStream presents `certificate` with, built once per
+  /// certificate (its chain is built then, fetching missing intermediates if
+  /// needed) and reused by every handshake after.
+  static member certificateContext (certificate: X509Certificate) : SslStreamCertificateContext =
+    contexts.GetValue(certificate, fun c ->
+      let c2 = match c with :? X509Certificate2 as c2 -> c2 | _ -> new X509Certificate2(c)
+      SslStreamCertificateContext.Create(c2, null))
+
+  /// Handshake options chosen from the server name the client sent (SNI),
+  /// with the chosen certificate's cached context. Pass it to
+  /// `SslStream.AuthenticateAsServerAsync(ServerOptionsSelectionCallback, ...)`.
+  static member serverOptionsSelection
+      (certificates: CertificateSelector, checkCertificateRevocation: bool, http2Enabled: bool) =
+    ServerOptionsSelectionCallback(fun _ hello _ _ ->
+      let opts = baseOptions checkCertificateRevocation http2Enabled
+      match certificates.Select(if String.IsNullOrEmpty hello.ServerName then null else hello.ServerName) with
+      | null -> () // no certificate: the handshake fails, as before
+      | certificate -> opts.ServerCertificateContext <- SslTransport.certificateContext certificate
+      ValueTask<SslServerAuthenticationOptions>(opts))
 
   let shutdownSocket (acceptSocket: Socket) =
     if acceptSocket <> null then
@@ -134,10 +163,10 @@ type SslTransport(listenSocket: Socket, certificates: CertificateSelector, cance
         this.sslStream <- new SslStream(this.networkStream, false)
 
         // Perform SSL handshake (with ALPN advertising h2, http/1.1).
-        let opts =
-          SslTransport.buildServerAuthenticationOptions(
+        let select =
+          SslTransport.serverOptionsSelection(
             certificates, checkCertificateRevocation = true, http2Enabled = true)
-        do! this.sslStream.AuthenticateAsServerAsync(opts, cancellationToken)
+        do! this.sslStream.AuthenticateAsServerAsync(select, null, cancellationToken)
         this.negotiatedApplicationProtocol <- this.sslStream.NegotiatedApplicationProtocol
         
         return Ok(remoteBinding socket)
