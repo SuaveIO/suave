@@ -553,6 +553,25 @@ let proxyForwardingTests (_ : SuaveConfig) =
   let sendFront meth path headers body = send front.Value meth path headers body
 
   testSequenced <| testList "Proxy forwarding" [
+    testCase "proxyWithClient sends through the given client, within its connection cap" <| fun _ ->
+      let connections = ref 0
+      let handler =
+        new Net.Http.SocketsHttpHandler(
+          AllowAutoRedirect = false, UseCookies = false, MaxConnectionsPerServer = 2,
+          ConnectCallback = fun context ct ->
+            Interlocked.Increment connections |> ignore
+            let socket = new Socket(SocketType.Stream, ProtocolType.Tcp)
+            ValueTask<IO.Stream>(task {
+              do! socket.ConnectAsync(context.DnsEndPoint, ct)
+              return new NetworkStream(socket, true) :> IO.Stream }))
+      use client = new Net.Http.HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
+      use capped = new EphemeralServer(proxyWithClient client defaultProxyOptions upstream.Value.Uri)
+      let replies = Array.init 20 (fun i -> Task.Run(fun () -> send capped "GET" (sprintf "/n%d" i) [] None)) |> Task.WhenAll
+      for (response, _) in replies.Result do
+        Expect.equal (int response.StatusCode) 200 "forwarded"
+      Expect.isGreaterThan connections.Value 0 "the given client was used"
+      Expect.isLessThanOrEqual connections.Value 2 "no more connections to the upstream than the client allows"
+
     testCase "the raw path and query string arrive unchanged" <| fun _ ->
       let _, body = sendFront "GET" "/a/b%2Fc?x=1&y=two%20words" [] None
       Expect.stringStarts (text body) "GET /a/b%2Fc?x=1&y=two%20words\n" "path and query"
