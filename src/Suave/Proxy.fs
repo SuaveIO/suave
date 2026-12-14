@@ -219,13 +219,14 @@ let private client =
       PooledConnectionLifetime = TimeSpan.FromMinutes 2.)
   new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
 
-/// Forwards requests to `upstream`, whose path, if any, prefixes every
-/// forwarded path (`http://backend/api` maps `/users?id=1` to
-/// `http://backend/api/users?id=1`). Answers 502 when the upstream cannot be
-/// reached and 504 when it does not answer within `options.timeout`. Throws
-/// `ArgumentException` immediately for a non-http(s) upstream or a
-/// non-positive timeout.
-let proxyWith (options : ProxyOptions) (upstream : Uri) : WebPart =
+/// As `proxyWith`, sending the requests with `client`, for control over its
+/// connections: for example a `SocketsHttpHandler` whose
+/// `MaxConnectionsPerServer` caps the connections to each upstream, so that
+/// bursts wait for a pooled connection instead of opening new ones. The
+/// client should not follow redirects or keep cookies (one client's cookies
+/// would go with another's requests), and its `Timeout` should be infinite:
+/// `options.timeout` applies per request.
+let proxyWithClient (client : HttpClient) (options : ProxyOptions) (upstream : Uri) : WebPart =
   if not upstream.IsAbsoluteUri || (upstream.Scheme <> Uri.UriSchemeHttp && upstream.Scheme <> Uri.UriSchemeHttps) then
     invalidArg (nameof upstream) "The upstream must be an absolute http or https URI"
   if options.timeout <= TimeSpan.Zero then
@@ -251,6 +252,15 @@ let proxyWith (options : ProxyOptions) (upstream : Uri) : WebPart =
     match targetUri upstream ctx.request with
     | Some target -> Async.AwaitTask (forward target ctx)
     | None -> failWith HTTP_400 "Bad Request" ctx
+
+/// Forwards requests to `upstream`, whose path, if any, prefixes every
+/// forwarded path (`http://backend/api` maps `/users?id=1` to
+/// `http://backend/api/users?id=1`). Answers 502 when the upstream cannot be
+/// reached and 504 when it does not answer within `options.timeout`. Throws
+/// `ArgumentException` immediately for a non-http(s) upstream or a
+/// non-positive timeout.
+let proxyWith (options : ProxyOptions) (upstream : Uri) : WebPart =
+  proxyWithClient client options upstream
 
 /// Forwards requests to `upstream` with `defaultProxyOptions`. See `proxyWith`.
 let proxy (upstream : Uri) : WebPart =
