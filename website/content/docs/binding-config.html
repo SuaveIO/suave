@@ -265,6 +265,35 @@ let main argv =
       </div>
       <p>When a binding fails to bind, <code>listening</code> raises the <code>SocketException</code> and the server task is faulted with it, so neither waits for ever. Cancelling the token stops the server cleanly: the task completes without an exception.</p>
 
+      <h2 id="socket-activation">Socket Activation (systemd)</h2>
+      <p>With socket activation, systemd opens the listening sockets and hands them to the server when it starts. The ports stay open while the server restarts, so connections that arrive in the meantime wait in the queue and are answered once it is back, instead of being refused. Call <code>SocketActivation.listen ()</code> before starting the server: a binding whose address and port match a socket systemd passed uses that socket, and the others open their own as usual.</p>
+      <div class="code-block">
+        <pre><code>open Suave
+
+[&lt;EntryPoint&gt;]
+let main argv =
+  // The sockets systemd passed (LISTEN_FDS), by address; empty when started without them.
+  SocketActivation.listen () |&gt; ignore
+  let config =
+    { defaultConfig with
+        bindings = [ HttpBinding.createSimple HTTP "0.0.0.0" 80 ] }
+  startWebServer config (Successful.OK "Hello")
+  0</code></pre>
+      </div>
+      <p>A socket unit beside the service names the sockets. With <code>BindIPv6Only=ipv6-only</code>, an IPv6 socket matches a <code>"::"</code> binding and leaves IPv4 to a <code>"0.0.0.0"</code> one:</p>
+      <div class="code-block">
+        <pre><code># /etc/systemd/system/myapp.socket
+[Socket]
+ListenStream=0.0.0.0:80
+ListenStream=[::]:80
+BindIPv6Only=ipv6-only
+Service=myapp.service
+
+[Install]
+WantedBy=sockets.target</code></pre>
+      </div>
+      <p>The service needs nothing special, and <code>systemctl restart myapp</code> no longer refuses connections. <code>listen</code> removes <code>LISTEN_PID</code>, <code>LISTEN_FDS</code> and <code>LISTEN_FDNAMES</code> and marks the sockets close-on-exec, so processes the server starts inherit neither. It takes the sockets only when <code>LISTEN_PID</code> is this process: run the program directly (<code>dotnet app.dll</code>), not through a launcher that starts it as a child, such as <code>dotnet fsi</code>. A binding that uses a socket from systemd runs one acceptor. <code>SocketActivation.add</code> hands over a listening socket opened some other way.</p>
+
       <h2>Compression Configuration</h2>
       <p>Files served by <code>Files</code> and <code>browse</code> are compressed with gzip or deflate when the client accepts it and the MIME type map marks their type as compressible. Responses that web parts build (<code>OK</code>, <code>Successful.ok</code> and the like) are not compressed unless they opt in with <code>Writers.compress</code>:</p>
       <div class="code-block">

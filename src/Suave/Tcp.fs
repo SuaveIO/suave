@@ -401,8 +401,12 @@ let runServerEx acceptorCount maxConcurrentOps bufferSize (binding: SocketBindin
       RuntimeInformation.IsOSPlatform(OSPlatform.Linux)
       || RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
       || RuntimeInformation.IsOSPlatform(OSPlatform.FreeBSD)
+    // A socket the service manager opened (socket activation) is used as it
+    // is: one socket, so one acceptor.
+    let inherited = SocketActivation.take binding.endpoint
     let effective =
-      if acceptorCount = 0 then
+      if inherited.IsSome then 1
+      elif acceptorCount = 0 then
         if canReusePort then min Environment.ProcessorCount autoAcceptorCap
         else 1
       else
@@ -413,18 +417,23 @@ let runServerEx acceptorCount maxConcurrentOps bufferSize (binding: SocketBindin
     // Open all listen sockets first so we can fail fast if any bind fails.
     let listenSockets = Array.zeroCreate<Socket> effective
     try
-      for i = 0 to effective - 1 do
-        let s = new Socket(binding.endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
-        listenSockets.[i] <- s
-        enableRebinding(s)
+      match inherited with
+      | Some s ->
+        listenSockets.[0] <- s
         s.NoDelay <- true
-        if effective > 1 then
-          // Best-effort. If this fails we abort: bind would otherwise succeed
-          // only on the first socket and the rest would EADDRINUSE.
-          if not (tryEnableReusePort s) then
-            failwith "SO_REUSEPORT setsockopt failed; cannot run multiple acceptors"
-        aFewTimesDeterministic (fun () -> s.Bind binding.endpoint)
-        s.Listen MaxBacklog
+      | None ->
+        for i = 0 to effective - 1 do
+          let s = new Socket(binding.endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+          listenSockets.[i] <- s
+          enableRebinding(s)
+          s.NoDelay <- true
+          if effective > 1 then
+            // Best-effort. If this fails we abort: bind would otherwise succeed
+            // only on the first socket and the rest would EADDRINUSE.
+            if not (tryEnableReusePort s) then
+              failwith "SO_REUSEPORT setsockopt failed; cannot run multiple acceptors"
+          aFewTimesDeterministic (fun () -> s.Bind binding.endpoint)
+          s.Listen MaxBacklog
 
       let leader = listenSockets.[0]
       let _binding = { startData.binding with port = uint16((leader.LocalEndPoint :?> IPEndPoint).Port) }
@@ -439,7 +448,9 @@ let runServerEx acceptorCount maxConcurrentOps bufferSize (binding: SocketBindin
       let port = startData.binding.port
 
       if not runtime.hideStartupMessage then
-        if effective > 1 then
+        if inherited.IsSome then
+          Globals.writeMessage $"Smooth! Suave v{Globals.SuaveVersion} listener started in {startedListeningMilliseconds} ms with binding {ipAddress}:{port} (socket from the service manager)"
+        elif effective > 1 then
           Globals.writeMessage $"Smooth! Suave v{Globals.SuaveVersion} listener started in {startedListeningMilliseconds} ms with binding {ipAddress}:{port} ({effective} acceptors)"
         else
           Globals.writeMessage $"Smooth! Suave v{Globals.SuaveVersion} listener started in {startedListeningMilliseconds} ms with binding {ipAddress}:{port}"
