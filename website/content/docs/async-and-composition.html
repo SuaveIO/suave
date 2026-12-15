@@ -78,6 +78,7 @@
           <li><a href="/docs/recipes/">Recipes</a></li>
           <li><a href="/docs/faq.html">FAQ</a></li>
           <li><a href="/docs/fsharp-rest-api.html">REST API tutorial</a></li>
+          <li><a href="/docs/functional-web-programming.html">Functional web programming</a></li>
           <li><a href="/docs/fsharp-web-frameworks.html">Frameworks compared</a></li>
           <li><a href="/docs/api.html">Module map</a></li>
           <li><a href="/reference/">API reference</a></li>
@@ -87,6 +88,7 @@
 
         <h1>Async WebParts and &gt;=&gt;</h1>
         <p>Every Suave handler is a <code>WebPart</code>: a function from <code>HttpContext</code> to an async optional context.</p>
+        <p>For the ideas behind this, with your own filters, gates and wrappers and how to test them, see <a href="functional-web-programming.html">Functional web programming in F#</a>.</p>
         <div class="code-block"><pre><code>type WebPart = HttpContext -&gt; Async&lt;HttpContext option&gt;</code></pre></div>
 
         <h2>Async computation expressions</h2>
