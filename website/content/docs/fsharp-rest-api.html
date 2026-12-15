@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Build a JSON REST API in F# with Suave and System.Text.Json: CRUD routes, validation, status codes and query filters, with every response shown.">
+  <link rel="canonical" href="https://suave.io/docs/fsharp-rest-api.html">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Suave">
+  <meta property="og:title" content="Build a REST API in F# with Suave: a step-by-step tutorial">
+  <meta property="og:description" content="Build a JSON REST API in F# with Suave and System.Text.Json: CRUD routes, validation, status codes and query filters, with every response shown.">
+  <meta property="og:url" content="https://suave.io/docs/fsharp-rest-api.html">
+  <meta property="og:image" content="https://suave.io/images/head_600_trans.png">
+  <meta name="twitter:card" content="summary">
+  <title>Build a REST API in F# with Suave: a step-by-step tutorial</title>
+  <link rel="shortcut icon" href="/images/favicon.ico" type="image/x-icon">
+  <link rel="icon" href="/images/favicon-32x32.png" sizes="32x32" type="image/png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,650;8..60,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<header>
+    <div class="container">
+      <nav>
+        <a class="logo" href="/">
+          <img src="/images/head_600_trans.png" alt="" width="36" height="36">
+          Suave
+        </a>
+        <button id="hamburger" class="hamburger" aria-label="Toggle menu">
+          <span></span><span></span><span></span>
+        </button>
+        <ul id="nav-links" class="nav-links">
+          <li><a href="/">Home</a></li>
+          <li><a href="/docs/">Docs</a></li>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/reference/">API</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a></li>
+          <li><a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a></li>
+          <li><button id="theme-toggle" class="theme-toggle" aria-label="Toggle theme">☾</button></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <div class="docs-layout">
+      <aside class="docs-sidebar" aria-label="Documentation">
+        <h2>Start</h2>
+        <ul>
+          <li><a href="/docs/">Overview</a></li>
+          <li><a href="/docs/getting-started.html">Getting started</a></li>
+          <li><a href="/docs/routing.html">Routing</a></li>
+          <li><a href="/docs/request-response.html">Requests &amp; responses</a></li>
+        </ul>
+        <h2>Core</h2>
+        <ul>
+          <li><a href="/docs/router.html">Router</a></li>
+          <li><a href="/docs/binding-config.html">Bindings &amp; config</a></li>
+          <li><a href="/docs/file-handling.html">Files</a></li>
+          <li><a href="/docs/composition.html">Composition</a></li>
+          <li><a href="/docs/async-and-composition.html">Async &amp; &gt;=&gt;</a></li>
+          <li><a href="/docs/operators.html">Operators</a></li>
+          <li><a href="/docs/sessions.html">Sessions</a></li>
+          <li><a href="/docs/validation.html">Validation &amp; security</a></li>
+          <li><a href="/docs/rate-limiting.html">Rate limiting</a></li>
+          <li><a href="/docs/logging.html">Logging</a></li>
+          <li><a href="/docs/websockets.html">WebSockets</a></li>
+          <li><a href="/docs/http2.html">HTTP/2</a></li>
+          <li><a href="/docs/fastcgi.html">FastCGI</a></li>
+          <li><a href="/docs/dotliquid.html">DotLiquid</a></li>
+          <li><a href="/docs/deployment.html">Deployment</a></li>
+          <li><a href="/docs/performance.html">Performance</a></li>
+        </ul>
+        <h2>Guides</h2>
+        <ul>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="/docs/fsharp-rest-api.html">REST API tutorial</a></li>
+          <li><a href="/docs/fsharp-rest-api.html">REST API tutorial</a></li>
+          <li><a href="/docs/fsharp-web-frameworks.html">Frameworks compared</a></li>
+          <li><a href="/docs/api.html">Module map</a></li>
+          <li><a href="/reference/">API reference</a></li>
+        </ul>
+      </aside>
+      <div class="docs-content">
+
+        <h1>Build a REST API in F# with Suave</h1>
+        <p>In this tutorial you build a small JSON REST API in F#: a todo list you can list, create, read, update and delete, with validation, the right status codes and a query filter. It is about a hundred lines, in one file, with one package.</p>
+        <p>Every response shown below comes from running the code on this page.</p>
+
+        <h2 id="what">What you will build</h2>
+        <div class="table-scroll"><table>
+          <thead><tr><th>Request</th><th>Does</th><th>Answers</th></tr></thead>
+          <tbody>
+            <tr><td><code>GET /todos</code></td><td>Lists the todos; <code>?completed=true</code> or <code>false</code> filters them</td><td>200</td></tr>
+            <tr><td><code>POST /todos</code></td><td>Creates a todo from a JSON body</td><td>201, with a <code>Location</code> header</td></tr>
+            <tr><td><code>GET /todos/{id}</code></td><td>Reads one todo</td><td>200, or 404</td></tr>
+            <tr><td><code>PUT /todos/{id}</code></td><td>Replaces a todo</td><td>200, or 404</td></tr>
+            <tr><td><code>DELETE /todos/{id}</code></td><td>Deletes a todo</td><td>204, or 404</td></tr>
+          </tbody>
+        </table></div>
+        <p>Bad input answers 400, a wrong method 405 with an <code>Allow</code> header, and errors come back as JSON: <code>{"error": "..."}</code>.</p>
+
+        <h2 id="setup">1. Create the project</h2>
+        <p>You need the <a href="https://dotnet.microsoft.com/download">.NET 10 SDK</a>.</p>
+        <div class="code-block"><pre><code>dotnet new console -lang F# -o TodoApi
+cd TodoApi
+dotnet add package Suave</code></pre></div>
+        <p>Everything below goes in <code>Program.fs</code>, replacing what the template put there, in the order shown. It starts with these <code>open</code>s:</p>
+        <div class="code-block"><pre><code>open System
+open System.Collections.Concurrent
+open System.Text.Json
+open System.Threading
+open Suave
+open Suave.Filters
+open Suave.Operators
+open Suave.Successful
+open Suave.RequestErrors
+open Suave.Writers</code></pre></div>
+
+        <h2 id="model">2. The model and the store</h2>
+        <p>Two records: a <code>Todo</code> as the API stores and returns it, and a <code>TodoInput</code> for what a client sends, which has no <code>id</code> because the server assigns it.</p>
+        <div class="code-block"><pre><code>// The model: what the API stores, and what a client sends
+type Todo = { id : int; title : string; completed : bool }
+type TodoInput = { title : string; completed : bool }</code></pre></div>
+        <p>To keep the tutorial self-contained, todos live in memory. Suave answers many requests at once, so the store is a <code>ConcurrentDictionary</code>, and ids come from <code>Interlocked.Increment</code>, which never hands out the same number twice.</p>
+        <div class="code-block"><pre><code>// The store: in memory, safe to use from many requests at once
+let todos = ConcurrentDictionary&lt;int, Todo&gt;()
+let mutable lastId = 0
+let nextId () = Interlocked.Increment &amp;lastId</code></pre></div>
+        <p>In a real app this is where a database goes; only the handlers below touch the store.</p>
+
+        <h2 id="json">3. JSON in and out</h2>
+        <p>Suave sends and receives bytes and leaves the JSON library to you. This tutorial uses <code>System.Text.Json</code>, which comes with .NET and handles F# records. <code>JsonSerializerDefaults.Web</code> gives camelCase names and case-insensitive reading, the usual choice for web APIs.</p>
+        <div class="code-block"><pre><code>// JSON in and out
+let jsonOptions = JsonSerializerOptions(JsonSerializerDefaults.Web)
+
+let json (respond : string -&gt; WebPart) value =
+  respond (JsonSerializer.Serialize(value, jsonOptions))
+  &gt;=&gt; setMimeType "application/json; charset=utf-8"
+
+let problem (respond : string -&gt; WebPart) (message : string) =
+  json respond {| error = message |}
+
+let readJson&lt;'T&gt; (handle : 'T -&gt; WebPart) : WebPart =
+  request (fun r -&gt;
+    let body = Text.Encoding.UTF8.GetString r.rawForm
+    let parsed =
+      try Ok (JsonSerializer.Deserialize&lt;'T&gt;(body, jsonOptions))
+      with :? JsonException -&gt; Error "the body is not valid JSON"
+    match parsed with
+    | Ok value when not (isNull (box value)) -&gt; handle value
+    | Ok _ -&gt; problem BAD_REQUEST "send a JSON object"
+    | Error message -&gt; problem BAD_REQUEST message)</code></pre></div>
+        <ul>
+          <li><code>json</code> takes the response to send, such as <code>OK</code>, <code>CREATED</code> or <code>NOT_FOUND</code>, so one helper writes JSON with any status code.</li>
+          <li><code>problem</code> sends an error as <code>{"error": "..."}</code>, using an anonymous record.</li>
+          <li><code>readJson</code> reads the request body (<code>r.rawForm</code>) as a <code>'T</code> and hands it to the next handler, or answers 400 when the body is not JSON.</li>
+        </ul>
+
+        <h2 id="validation">4. Validation</h2>
+        <p>A plain function that returns <code>Result</code>: the input, tidied, or a message for the client.</p>
+        <div class="code-block"><pre><code>// Validation
+let validate (input : TodoInput) =
+  if String.IsNullOrWhiteSpace input.title then Error "title is required"
+  elif input.title.Length &gt; 200 then Error "title is longer than 200 characters"
+  else Ok { input with title = input.title.Trim() }</code></pre></div>
+
+        <h2 id="handlers">5. The handlers</h2>
+        <p>Each handler is a <code>WebPart</code>, Suave's name for a function that takes the request's context and either answers or passes.</p>
+        <div class="code-block"><pre><code>// Handlers
+let listTodos : WebPart =
+  request (fun r -&gt;
+    let all = todos.Values |&gt; Seq.sortBy (fun t -&gt; t.id) |&gt; List.ofSeq
+    let only completed = all |&gt; List.filter (fun t -&gt; t.completed = completed)
+    match r.queryParam "completed" with
+    | Choice1Of2 "true" -&gt; json OK (only true)
+    | Choice1Of2 "false" -&gt; json OK (only false)
+    | Choice1Of2 _ -&gt; problem BAD_REQUEST "completed must be true or false"
+    | Choice2Of2 _ -&gt; json OK all)
+
+let createTodo (input : TodoInput) : WebPart =
+  match validate input with
+  | Error message -&gt; problem BAD_REQUEST message
+  | Ok input -&gt;
+    let todo =
+      { id = nextId (); title = input.title; completed = input.completed }
+    todos.[todo.id] &lt;- todo
+    json CREATED todo &gt;=&gt; setHeader "Location" (sprintf "/todos/%d" todo.id)
+
+let getTodo (id : int) : WebPart =
+  warbler (fun _ -&gt;
+    match todos.TryGetValue id with
+    | true, todo -&gt; json OK todo
+    | _ -&gt; problem NOT_FOUND (sprintf "no todo with id %d" id))
+
+let updateTodo (id : int) (input : TodoInput) : WebPart =
+  match todos.TryGetValue id, validate input with
+  | (false, _), _ -&gt; problem NOT_FOUND (sprintf "no todo with id %d" id)
+  | _, Error message -&gt; problem BAD_REQUEST message
+  | _, Ok input -&gt;
+    let todo = { id = id; title = input.title; completed = input.completed }
+    todos.[id] &lt;- todo
+    json OK todo
+
+let deleteTodo (id : int) : WebPart =
+  warbler (fun _ -&gt;
+    match todos.TryRemove id with
+    | true, _ -&gt; NO_CONTENT
+    | _ -&gt; problem NOT_FOUND (sprintf "no todo with id %d" id))</code></pre></div>
+        <div class="callout"><p><strong>Why <code>request</code> and <code>warbler</code>?</strong> A <code>WebPart</code> is a value, often built once, when the routes are put together. Anything it computes at that point, such as the list of todos, would be computed once and never again. <code>request (fun r -&gt; ...)</code> and <code>warbler (fun ctx -&gt; ...)</code> delay the work until a request arrives. It matters most for <code>deleteTodo</code>. Without <code>warbler</code>, it would delete the todo as soon as the routes for <code>/todos/1</code> are built, which happens for every method, so a plain <code>GET</code> would delete it. See also the <a href="faq.html">FAQ</a>.</p></div>
+
+        <h2 id="routes">6. The routes</h2>
+        <div class="code-block"><pre><code>// Routes
+let app : WebPart =
+  choose [
+    path "/todos" &gt;=&gt; choose [
+      GET &gt;=&gt; listTodos
+      POST &gt;=&gt; readJson createTodo
+      setHeader "Allow" "GET, POST"
+      &gt;=&gt; problem METHOD_NOT_ALLOWED "use GET or POST" ]
+    pathScan "/todos/%d" (fun id -&gt;
+      choose [
+        GET &gt;=&gt; getTodo id
+        PUT &gt;=&gt; readJson (updateTodo id)
+        DELETE &gt;=&gt; deleteTodo id
+        setHeader "Allow" "GET, PUT, DELETE"
+        &gt;=&gt; problem METHOD_NOT_ALLOWED "use GET, PUT or DELETE" ])
+    problem NOT_FOUND "no such endpoint" ]</code></pre></div>
+        <ul>
+          <li><code>choose</code> tries each <code>WebPart</code> in turn and uses the first that answers.</li>
+          <li><code>path "/todos"</code> matches that path exactly. <code>pathScan "/todos/%d"</code> matches <code>/todos/</code> followed by a number and passes it in as an <code>int</code>, so <code>/todos/abc</code> does not match at all.</li>
+          <li><code>GET</code>, <code>POST</code>, <code>PUT</code> and <code>DELETE</code> are filters on the method. When none matches, the last entry answers 405 with the methods the resource does accept.</li>
+          <li>Anything else falls through to the final 404.</li>
+        </ul>
+        <p>Last comes the entry point:</p>
+        <div class="code-block"><pre><code>[&lt;EntryPoint&gt;]
+let main _ =
+  startWebServer defaultConfig app
+  0</code></pre></div>
+
+        <h2 id="run">7. Run it</h2>
+        <div class="code-block"><pre><code>dotnet run</code></pre></div>
+        <p>Suave listens on <code>http://127.0.0.1:8080</code>. In another terminal:</p>
+        <div class="code-block"><pre><code>$ curl -i -X POST localhost:8080/todos -H 'Content-Type: application/json' \
+    -d '{"title":"Write the tutorial","completed":false}'
+HTTP/1.1 201 Created
+Location: /todos/1
+
+{"id":1,"title":"Write the tutorial","completed":false}
+
+$ curl -i -X POST localhost:8080/todos -H 'Content-Type: application/json' \
+    -d '{"title":"Try Suave apps","completed":true}'
+HTTP/1.1 201 Created
+Location: /todos/2
+
+{"id":2,"title":"Try Suave apps","completed":true}
+
+$ curl -i localhost:8080/todos
+HTTP/1.1 200 OK
+
+[{"id":1,"title":"Write the tutorial","completed":false},{"id":2,"title":"Try Suave apps","completed":true}]
+
+$ curl -i -X PUT localhost:8080/todos/1 -H 'Content-Type: application/json' \
+    -d '{"title":"Write the tutorial","completed":true}'
+HTTP/1.1 200 OK
+
+{"id":1,"title":"Write the tutorial","completed":true}
+
+$ curl -i -X DELETE localhost:8080/todos/2
+HTTP/1.1 204 No Content
+
+$ curl -i localhost:8080/todos/2
+HTTP/1.1 404 Not Found
+
+{"error":"no todo with id 2"}</code></pre></div>
+        <p>Filtering with the query string:</p>
+        <div class="code-block"><pre><code>$ curl -i 'localhost:8080/todos?completed=true'
+HTTP/1.1 200 OK
+
+[{"id":1,"title":"Write the tutorial","completed":true}]</code></pre></div>
+
+        <h2 id="errors">8. When things go wrong</h2>
+        <p>Clients get a status code that says what went wrong, and a message they can show or log:</p>
+        <div class="code-block"><pre><code>$ curl -i -X POST localhost:8080/todos -H 'Content-Type: application/json' \
+    -d '{"title":"   ","completed":false}'
+HTTP/1.1 400 Bad Request
+
+{"error":"title is required"}
+
+$ curl -i -X POST localhost:8080/todos -H 'Content-Type: application/json' \
+    -d '{"title":'
+HTTP/1.1 400 Bad Request
+
+{"error":"the body is not valid JSON"}
+
+$ curl -i -X PATCH localhost:8080/todos/1
+HTTP/1.1 405 Method Not Allowed
+Allow: GET, PUT, DELETE
+
+{"error":"use GET, PUT or DELETE"}
+
+$ curl -i 'localhost:8080/todos?completed=maybe'
+HTTP/1.1 400 Bad Request
+
+{"error":"completed must be true or false"}</code></pre></div>
+
+        <h2 id="deploy">9. Put it online</h2>
+        <p>The quickest way is <a href="https://suaveapps.com">Suave apps</a>, hosting made for Suave, free for up to 3 apps. It runs a script whose <code>WebPart</code> is named <code>app</code>, so the same code works almost unchanged:</p>
+        <ul>
+          <li>Start the file with <code>#r "nuget: Suave"</code>, then the <code>open</code>s and the rest of the code as above.</li>
+          <li>Leave out <code>main</code> and <code>startWebServer</code>: the platform serves <code>app</code> at its own HTTPS address.</li>
+          <li>Create a script app in the dashboard and paste it in, or push it to a GitHub repository linked to your account.</li>
+        </ul>
+        <p>An app that has had no requests for a while is stopped (after 5 minutes on the Free plan), and its memory goes with it. To keep the todos, store them with <code>Kv</code> from <code>Suave.Hosting</code>, the key-value store every app has; see <a href="https://suaveapps.com/docs#storage">Storage</a> in the Suave apps docs. To run it on your own server instead, see <a href="deployment.html">Deployment</a>.</p>
+
+        <h2 id="next">Where to go next</h2>
+        <ul>
+          <li><a href="recipes/basic-auth.html">Protect the API with Basic authentication</a>, or <a href="rate-limiting.html">rate-limit it</a>.</li>
+          <li><a href="routing.html">Routing</a> and <a href="request-response.html">requests and responses</a> in more depth.</li>
+          <li><a href="websockets.html">Push changes to clients with WebSockets</a>.</li>
+          <li>Choosing a framework? See <a href="fsharp-web-frameworks.html">F# web frameworks compared</a>.</li>
+        </ul>
+
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-links">
+        <a href="/docs/">Documentation</a>
+        <a href="/docs/recipes/">Recipes</a>
+        <a href="/reference/">API Reference</a>
+        <a href="/docs/faq.html">FAQ</a>
+        <a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a>
+        <a href="https://github.com/SuaveIO/suave/blob/master/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+      <p>&copy; 2026 Suave. Open source, Apache-2.0 licensed.</p>
+      <p>Suave is created and maintained by Ademar Gonzalez.</p>
+    </div>
+  </footer>
+  <script src="/js/main.js"></script>
+</body>
+</html>
