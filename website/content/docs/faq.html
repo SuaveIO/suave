@@ -77,6 +77,7 @@
         <ul>
           <li><a href="/docs/recipes/">Recipes</a></li>
           <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="/docs/fsharp-web-frameworks.html">Frameworks compared</a></li>
           <li><a href="/docs/api.html">Module map</a></li>
           <li><a href="/reference/">API reference</a></li>
         </ul>
@@ -170,6 +171,11 @@ let app = choose [
         <div class="faq-item">
           <h3>My app is hosted under a path prefix / behind a proxy</h3>
           <p>Ensure your <code>path</code> / <code>pathScan</code> values match what Suave sees after the proxy. Configure forwarded headers at the reverse proxy and align bindings. See <a href="deployment.html">Deployment</a>.</p>
+        </div>
+
+        <div class="faq-item">
+          <h3>Should I use Suave, Giraffe, Falco or Saturn?</h3>
+          <p>It depends mostly on whether you want ASP.NET Core underneath. Suave brings its own server and needs nothing else; Giraffe, Falco, Saturn and Oxpecker run on ASP.NET Core. See <a href="fsharp-web-frameworks.html">F# web frameworks compared</a>, with the same app written in each.</p>
         </div>
 
         <div class="faq-item">
