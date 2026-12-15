@@ -83,6 +83,7 @@
           <li><a href="/docs/faq.html">FAQ</a></li>
           <li><a href="/docs/fsharp-rest-api.html">REST API tutorial</a></li>
           <li><a href="/docs/functional-web-programming.html">Functional web programming</a></li>
+          <li><a href="/docs/fsharp-microservices-docker.html">Microservices in Docker</a></li>
           <li><a href="/docs/fsharp-web-frameworks.html">Frameworks compared</a></li>
           <li><a href="/docs/api.html">Module map</a></li>
           <li><a href="/reference/">API reference</a></li>
@@ -176,6 +177,7 @@ let main argv =
 
       <h2>Docker Deployment</h2>
       <p>Suave only needs the <code>runtime</code> image, not <code>aspnet</code>. The image below runs as the non-root user that the .NET images provide (<code>$APP_UID</code>), and binds to <code>0.0.0.0</code> so the published port can reach it:</p>
+        <p>For a complete example with two services calling each other in Docker Compose, see <a href="fsharp-microservices-docker.html">F# microservices in Docker</a>.</p>
       <div class="code-block">
         <pre><code># Dockerfile
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build

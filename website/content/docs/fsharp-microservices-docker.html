@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Two F# microservices with Suave, in Docker and Compose: settings from the environment, health checks, graceful SIGTERM, a 208 MB non-root image, 503 on failure.">
+  <link rel="canonical" href="https://suave.io/docs/fsharp-microservices-docker.html">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Suave">
+  <meta property="og:title" content="F# microservices in Docker with Suave: a complete example">
+  <meta property="og:description" content="Two F# microservices with Suave, in Docker and Compose: settings from the environment, health checks, graceful SIGTERM, a 208 MB non-root image, 503 on failure.">
+  <meta property="og:url" content="https://suave.io/docs/fsharp-microservices-docker.html">
+  <meta property="og:image" content="https://suave.io/images/head_600_trans.png">
+  <meta name="twitter:card" content="summary">
+  <title>F# microservices in Docker with Suave: a complete example</title>
+  <link rel="shortcut icon" href="/images/favicon.ico" type="image/x-icon">
+  <link rel="icon" href="/images/favicon-32x32.png" sizes="32x32" type="image/png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,650;8..60,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<header>
+    <div class="container">
+      <nav>
+        <a class="logo" href="/">
+          <img src="/images/head_600_trans.png" alt="" width="36" height="36">
+          Suave
+        </a>
+        <button id="hamburger" class="hamburger" aria-label="Toggle menu">
+          <span></span><span></span><span></span>
+        </button>
+        <ul id="nav-links" class="nav-links">
+          <li><a href="/">Home</a></li>
+          <li><a href="/docs/">Docs</a></li>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/reference/">API</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a></li>
+          <li><a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a></li>
+          <li><button id="theme-toggle" class="theme-toggle" aria-label="Toggle theme">☾</button></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <div class="docs-layout">
+      <aside class="docs-sidebar" aria-label="Documentation">
+        <h2>Start</h2>
+        <ul>
+          <li><a href="/docs/">Overview</a></li>
+          <li><a href="/docs/getting-started.html">Getting started</a></li>
+          <li><a href="/docs/routing.html">Routing</a></li>
+          <li><a href="/docs/request-response.html">Requests &amp; responses</a></li>
+        </ul>
+        <h2>Core</h2>
+        <ul>
+          <li><a href="/docs/router.html">Router</a></li>
+          <li><a href="/docs/binding-config.html">Bindings &amp; config</a></li>
+          <li><a href="/docs/file-handling.html">Files</a></li>
+          <li><a href="/docs/composition.html">Composition</a></li>
+          <li><a href="/docs/async-and-composition.html">Async &amp; &gt;=&gt;</a></li>
+          <li><a href="/docs/operators.html">Operators</a></li>
+          <li><a href="/docs/sessions.html">Sessions</a></li>
+          <li><a href="/docs/validation.html">Validation &amp; security</a></li>
+          <li><a href="/docs/rate-limiting.html">Rate limiting</a></li>
+          <li><a href="/docs/logging.html">Logging</a></li>
+          <li><a href="/docs/websockets.html">WebSockets</a></li>
+          <li><a href="/docs/http2.html">HTTP/2</a></li>
+          <li><a href="/docs/fastcgi.html">FastCGI</a></li>
+          <li><a href="/docs/dotliquid.html">DotLiquid</a></li>
+          <li><a href="/docs/deployment.html">Deployment</a></li>
+          <li><a href="/docs/performance.html">Performance</a></li>
+        </ul>
+        <h2>Guides</h2>
+        <ul>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="/docs/fsharp-rest-api.html">REST API tutorial</a></li>
+          <li><a href="/docs/functional-web-programming.html">Functional web programming</a></li>
+          <li><a href="/docs/fsharp-microservices-docker.html">Microservices in Docker</a></li>
+          <li><a href="/docs/fsharp-web-frameworks.html">Frameworks compared</a></li>
+          <li><a href="/docs/api.html">Module map</a></li>
+          <li><a href="/reference/">API reference</a></li>
+        </ul>
+      </aside>
+      <div class="docs-content">
+
+        <h1>F# microservices in Docker with Suave</h1>
+        <p>This page builds two small F# services, each in its own container, and runs them together with Docker Compose. A <strong>stock</strong> service knows how many of each product are left. A <strong>shop</strong> service answers customers, and asks stock over HTTP whether a product is available.</p>
+        <p>Each service is about thirty lines of F#. Along the way they get what a service needs to behave well in a container: settings from the environment, a health check, a clean stop on <code>SIGTERM</code>, a small image that runs as a non-root user, and a useful answer when the other service is down.</p>
+        <p>Everything here was built and run with Suave 4.5, .NET 10, Docker 29 and Compose 2.40; the output shown is from those runs.</p>
+
+        <h2 id="layout">The layout</h2>
+        <div class="code-block"><pre><code>shop-demo/
+├── Service.fs          the template every service shares
+├── stock/
+│   ├── Stock.fsproj
+│   └── Program.fs
+├── shop/
+│   ├── Shop.fsproj
+│   └── Program.fs
+├── Dockerfile          one Dockerfile for both
+├── .dockerignore
+└── compose.yaml</code></pre></div>
+
+        <h2 id="template">1. A template every service shares</h2>
+        <p>What makes a process a good container citizen is the same for every service, so it lives in one file that both projects compile:</p>
+        <div class="code-block"><pre><code>/// What every service needs to run well in a container.
+module Service
+
+open System
+open System.IO
+open System.Net.Http
+open System.Runtime.InteropServices
+open System.Threading
+open Suave
+
+/// A setting from the environment, or a default.
+let env name fallback =
+  match Environment.GetEnvironmentVariable name with
+  | null | "" -&gt; fallback
+  | value -&gt; value
+
+let ip = env "SUAVE_IP" "127.0.0.1"
+let port = int (env "SUAVE_PORT" "8080")
+
+/// For the Docker HEALTHCHECK: asks the running service for /health.
+let private healthCheck () =
+  use client = new HttpClient(Timeout = TimeSpan.FromSeconds 3.)
+  try
+    let url = sprintf "http://127.0.0.1:%d/health" port
+    if client.GetAsync(url).Result.IsSuccessStatusCode then 0 else 1
+  with _ -&gt; 1
+
+/// Runs a service until SIGTERM, letting requests in flight finish.
+let run (argv : string[]) (app : WebPart) =
+  if argv = [| "--healthcheck" |] then healthCheck () else
+  use stopping = new CancellationTokenSource()
+  use sigterm =
+    PosixSignalRegistration.Create(PosixSignal.SIGTERM, fun signal -&gt;
+      signal.Cancel &lt;- true // return from main instead of exiting at once
+      stopping.Cancel())
+  let config =
+    { defaultConfig with
+        bindings = [ HttpBinding.createSimple HTTP ip port ]
+        cancellationToken = stopping.Token
+        compressedFilesFolder = Some (Path.GetTempPath()) }
+  startWebServer config app
+  0</code></pre></div>
+        <ul>
+          <li><strong>Settings from the environment.</strong> Suave reads no environment variables itself, and <code>ASPNETCORE_URLS</code> does not apply to it. Its default binding is <code>127.0.0.1:8080</code>, which nothing outside the container can reach, so the service reads <code>SUAVE_IP</code> and <code>SUAVE_PORT</code>, and the image sets the IP to <code>0.0.0.0</code>.</li>
+          <li><strong>A health check.</strong> <code>dotnet Service.dll --healthcheck</code> asks the running service for <code>/health</code> and exits with 0 or 1. The runtime image has no <code>curl</code>, so the service checks itself.</li>
+          <li><strong>A clean stop.</strong> <code>docker stop</code> sends <code>SIGTERM</code>. The handler cancels <code>cancellationToken</code>, so Suave stops accepting connections, lets requests in flight finish, and <code>main</code> returns. Without it, the process ends at once and drops those requests.</li>
+          <li><code>compressedFilesFolder</code> points at the temp folder, because the app folder is read-only for the non-root user.</li>
+        </ul>
+
+        <h2 id="stock">2. The stock service</h2>
+        <div class="code-block"><pre><code>open System.Text.Json
+open Suave
+open Suave.Filters
+open Suave.Operators
+open Suave.Successful
+open Suave.RequestErrors
+open Suave.Writers
+
+// How many of each product are left
+let levels = dict [ "tea", 12; "coffee", 0; "cocoa", 5 ]
+
+let json value =
+  OK (JsonSerializer.Serialize value)
+  &gt;=&gt; setMimeType "application/json; charset=utf-8"
+
+let app =
+  choose [
+    GET &gt;=&gt; path "/health" &gt;=&gt; OK "ok"
+    GET &gt;=&gt; pathScan "/stock/%s" (fun sku -&gt;
+      match levels.TryGetValue sku with
+      | true, available -&gt; json {| sku = sku; available = available |}
+      | _ -&gt; NOT_FOUND "unknown product") ]
+
+[&lt;EntryPoint&gt;]
+let main argv = Service.run argv app</code></pre></div>
+        <p>A real service would read a database; the dictionary keeps the example short.</p>
+
+        <h2 id="shop">3. The shop service</h2>
+        <p>The shop knows product names and asks stock for availability:</p>
+        <div class="code-block"><pre><code>open System
+open System.Net.Http
+open System.Net.Http.Json
+open System.Text.Json
+open Suave
+open Suave.Filters
+open Suave.Operators
+open Suave.Successful
+open Suave.RequestErrors
+open Suave.ServerErrors
+open Suave.Writers
+
+type Stock = { sku : string; available : int }
+
+// The stock service: its address comes from the environment
+let stock =
+  new HttpClient(
+    BaseAddress = Uri (Service.env "STOCK_URL" "http://127.0.0.1:8081"),
+    Timeout = TimeSpan.FromSeconds 2.)
+
+let names =
+  dict [ "tea", "Green tea"; "coffee", "Coffee beans"; "cocoa", "Cocoa" ]
+
+let json value =
+  OK (JsonSerializer.Serialize value)
+  &gt;=&gt; setMimeType "application/json; charset=utf-8"
+
+let product (sku : string) : WebPart =
+  fun ctx -&gt; async {
+    match names.TryGetValue sku with
+    | false, _ -&gt; return! NOT_FOUND "unknown product" ctx
+    | true, name -&gt;
+      try
+        let url = "/stock/" + Uri.EscapeDataString sku
+        let! level = stock.GetFromJsonAsync&lt;Stock&gt; url |&gt; Async.AwaitTask
+        let inStock = level.available &gt; 0
+        return! json {| sku = sku; name = name; inStock = inStock |} ctx
+      with _ -&gt;
+        return! SERVICE_UNAVAILABLE "stock is unavailable, try later" ctx }
+
+let app =
+  choose [
+    GET &gt;=&gt; path "/health" &gt;=&gt; OK "ok"
+    GET &gt;=&gt; pathScan "/products/%s" product ]
+
+[&lt;EntryPoint&gt;]
+let main argv = Service.run argv app</code></pre></div>
+        <ul>
+          <li>The stock service's address comes from <code>STOCK_URL</code>, so the same code runs on a laptop and in Compose.</li>
+          <li>One <code>HttpClient</code> is shared by all requests, with a two-second timeout: a slow dependency should not hold the shop's requests open.</li>
+          <li>When stock cannot be reached, the shop answers <strong>503</strong> with a message, rather than failing with a 500. Clients and load balancers know a 503 is worth retrying.</li>
+        </ul>
+
+        <h2 id="projects">4. The project files</h2>
+        <p>Both projects look like this, apart from their folder:</p>
+        <div class="code-block"><pre><code>&lt;Project Sdk="Microsoft.NET.Sdk"&gt;
+  &lt;PropertyGroup&gt;
+    &lt;OutputType&gt;Exe&lt;/OutputType&gt;
+    &lt;TargetFramework&gt;net10.0&lt;/TargetFramework&gt;
+    &lt;AssemblyName&gt;Service&lt;/AssemblyName&gt;
+  &lt;/PropertyGroup&gt;
+  &lt;ItemGroup&gt;
+    &lt;Compile Include="../Service.fs" /&gt;
+    &lt;Compile Include="Program.fs" /&gt;
+  &lt;/ItemGroup&gt;
+  &lt;ItemGroup&gt;
+    &lt;PackageReference Include="Suave" Version="4.5.0" /&gt;
+  &lt;/ItemGroup&gt;
+&lt;/Project&gt;</code></pre></div>
+        <p><code>AssemblyName</code> is <code>Service</code> in both, so every image starts the same way, <code>dotnet Service.dll</code>, and one Dockerfile serves them all.</p>
+
+        <h2 id="native">5. Run them without Docker</h2>
+        <p>Give each its own port, and tell the shop where stock is:</p>
+        <div class="code-block"><pre><code># terminal 1
+SUAVE_PORT=8081 dotnet run --project stock
+
+# terminal 2
+SUAVE_PORT=8082 STOCK_URL=http://127.0.0.1:8081 dotnet run --project shop
+
+# terminal 3
+curl localhost:8082/products/tea</code></pre></div>
+
+        <h2 id="dockerfile">6. One Dockerfile</h2>
+        <div class="code-block"><pre><code># One Dockerfile for every service: docker build --build-arg SERVICE=stock .
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ARG SERVICE
+WORKDIR /src
+# Restore first, so the packages layer is reused until the project file changes
+COPY ${SERVICE}/*.fsproj ${SERVICE}/
+RUN dotnet restore ${SERVICE}
+COPY Service.fs .
+COPY ${SERVICE}/ ${SERVICE}/
+RUN dotnet publish ${SERVICE} -c Release --no-restore -o /app
+
+# Suave needs the .NET runtime only, not ASP.NET Core
+FROM mcr.microsoft.com/dotnet/runtime:10.0
+WORKDIR /app
+COPY --from=build /app .
+ENV SUAVE_IP=0.0.0.0 \
+    SUAVE_PORT=8080
+EXPOSE 8080
+USER $APP_UID
+HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["dotnet", "Service.dll", "--healthcheck"]
+ENTRYPOINT ["dotnet", "Service.dll"]</code></pre></div>
+        <p>and a <code>.dockerignore</code>, so local build output never reaches the image:</p>
+        <div class="code-block"><pre><code>**/bin/
+**/obj/</code></pre></div>
+        <ul>
+          <li><strong>Two stages.</strong> The SDK image builds; the final image holds only the .NET runtime and the published service. Suave does not need ASP.NET Core, so <code>dotnet/runtime</code> is enough. Each image came to <strong>208 MB</strong>.</li>
+          <li><strong>Restore first.</strong> Copying the project file and restoring before copying the code keeps the package layer cached until the dependencies change.</li>
+          <li><strong>Non-root.</strong> <code>USER $APP_UID</code> uses the unprivileged user the .NET images provide; inside the container, <code>id -u</code> printed <code>1654</code>.</li>
+          <li><strong>Exec form.</strong> <code>ENTRYPOINT ["dotnet", ...]</code> makes <code>dotnet</code> the process that receives <code>SIGTERM</code>. The shell form would put a shell in between.</li>
+        </ul>
+
+        <h2 id="compose">7. Compose</h2>
+        <div class="code-block"><pre><code>services:
+  stock:
+    build:
+      context: .
+      args:
+        SERVICE: stock
+    restart: unless-stopped
+
+  shop:
+    build:
+      context: .
+      args:
+        SERVICE: shop
+    environment:
+      STOCK_URL: http://stock:8080
+    ports:
+      - "8080:8080"
+    depends_on:
+      stock:
+        condition: service_healthy
+    restart: unless-stopped</code></pre></div>
+        <ul>
+          <li>Inside the Compose network, each service is reachable by its name, so the shop finds stock at <code>http://stock:8080</code>.</li>
+          <li>Only the shop publishes a port. Stock is reachable from the shop, not from outside.</li>
+          <li><code>condition: service_healthy</code> starts the shop only once stock's health check passes.</li>
+        </ul>
+
+        <h2 id="run">8. Run it</h2>
+        <div class="code-block"><pre><code>$ docker compose up --build -d
+ Container shop-demo-stock-1  Healthy
+ Container shop-demo-shop-1  Started
+
+$ curl localhost:8080/products/tea
+{"inStock":true,"name":"Green tea","sku":"tea"}
+
+$ curl localhost:8080/products/coffee
+{"inStock":false,"name":"Coffee beans","sku":"coffee"}
+
+$ curl -i localhost:8080/products/nope
+HTTP/1.1 404 Not Found
+
+unknown product</code></pre></div>
+
+        <h2 id="failure">9. When a service goes down</h2>
+        <div class="code-block"><pre><code>$ docker compose stop stock
+ Container shop-demo-stock-1  Stopped
+
+$ curl -i localhost:8080/products/tea
+HTTP/1.1 503 Service Unavailable
+
+stock is unavailable, try later
+
+$ docker compose start stock
+$ curl localhost:8080/products/tea
+{"inStock":true,"name":"Green tea","sku":"tea"}
+
+$ docker compose logs stock
+stock-1  | Smooth! Suave v4.5.0.0 listener started in 12.6606 ms with binding 0.0.0.0:8080
+stock-1  | Stopping TCP server due to cancellation requested
+stock-1  | Smooth! Suave v4.5.0.0 listener started in 12.4093 ms with binding 0.0.0.0:8080</code></pre></div>
+        <p>While stock is stopped, the shop keeps answering, with a 503 that says why. Once stock is back, the next request succeeds; nothing had to restart. Stopping stock took about a quarter of a second: Suave stopped on the signal instead of Docker waiting ten seconds and killing it.</p>
+
+        <h2 id="further">Going further</h2>
+        <ul>
+          <li><strong>Kubernetes.</strong> The same images work. Use an <code>httpGet</code> probe on <code>/health</code> instead of the Dockerfile's <code>HEALTHCHECK</code>; the <code>SIGTERM</code> handling already does what Kubernetes expects. Keep the termination grace period above Suave's drain time, 5 seconds by default.</li>
+          <li><strong>Retries.</strong> The shop fails fast. To retry or break the circuit on a flaky dependency, wrap the <code>HttpClient</code> with a resilience library such as Polly.</li>
+          <li><strong>Logs.</strong> Containers expect logs on standard output, which is where Suave's own messages go; <code>docker compose logs</code> collects them.</li>
+          <li><strong>Behind a proxy.</strong> The <a href="deployment.html">deployment guide</a> covers nginx in front, HTTPS, systemd and more.</li>
+        </ul>
+        <p>Rather not run containers? <a href="https://suaveapps.com">Suave apps</a> hosts Suave apps from a script or a GitHub repository, with HTTPS, free for up to 3 apps. For the code inside a service, see <a href="fsharp-rest-api.html">Build a REST API in F#</a> and <a href="functional-web-programming.html">Functional web programming in F#</a>.</p>
+
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-links">
+        <a href="/docs/">Documentation</a>
+        <a href="/docs/recipes/">Recipes</a>
+        <a href="/reference/">API Reference</a>
+        <a href="/docs/faq.html">FAQ</a>
+        <a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a>
+        <a href="https://github.com/SuaveIO/suave/blob/master/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+      <p>&copy; 2026 Suave. Open source, Apache-2.0 licensed.</p>
+      <p>Suave is created and maintained by Ademar Gonzalez.</p>
+    </div>
+  </footer>
+  <script src="/js/main.js"></script>
+</body>
+</html>
