@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Web apps as functions in F#: write filters, gates, writers and wrappers, combine them with &gt;=&gt; and choose, and unit-test handlers without a server.">
+  <link rel="canonical" href="https://suave.io/docs/functional-web-programming.html">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Suave">
+  <meta property="og:title" content="Functional web programming in F# and .NET with Suave">
+  <meta property="og:description" content="Web apps as functions in F#: write filters, gates, writers and wrappers, combine them with &gt;=&gt; and choose, and unit-test handlers without a server.">
+  <meta property="og:url" content="https://suave.io/docs/functional-web-programming.html">
+  <meta property="og:image" content="https://suave.io/images/head_600_trans.png">
+  <meta name="twitter:card" content="summary">
+  <title>Functional web programming in F# and .NET with Suave</title>
+  <link rel="shortcut icon" href="/images/favicon.ico" type="image/x-icon">
+  <link rel="icon" href="/images/favicon-32x32.png" sizes="32x32" type="image/png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,650;8..60,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<header>
+    <div class="container">
+      <nav>
+        <a class="logo" href="/">
+          <img src="/images/head_600_trans.png" alt="" width="36" height="36">
+          Suave
+        </a>
+        <button id="hamburger" class="hamburger" aria-label="Toggle menu">
+          <span></span><span></span><span></span>
+        </button>
+        <ul id="nav-links" class="nav-links">
+          <li><a href="/">Home</a></li>
+          <li><a href="/docs/">Docs</a></li>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/reference/">API</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a></li>
+          <li><a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a></li>
+          <li><button id="theme-toggle" class="theme-toggle" aria-label="Toggle theme">☾</button></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <div class="docs-layout">
+      <aside class="docs-sidebar" aria-label="Documentation">
+        <h2>Start</h2>
+        <ul>
+          <li><a href="/docs/">Overview</a></li>
+          <li><a href="/docs/getting-started.html">Getting started</a></li>
+          <li><a href="/docs/routing.html">Routing</a></li>
+          <li><a href="/docs/request-response.html">Requests &amp; responses</a></li>
+        </ul>
+        <h2>Core</h2>
+        <ul>
+          <li><a href="/docs/router.html">Router</a></li>
+          <li><a href="/docs/binding-config.html">Bindings &amp; config</a></li>
+          <li><a href="/docs/file-handling.html">Files</a></li>
+          <li><a href="/docs/composition.html">Composition</a></li>
+          <li><a href="/docs/async-and-composition.html">Async &amp; &gt;=&gt;</a></li>
+          <li><a href="/docs/operators.html">Operators</a></li>
+          <li><a href="/docs/sessions.html">Sessions</a></li>
+          <li><a href="/docs/validation.html">Validation &amp; security</a></li>
+          <li><a href="/docs/rate-limiting.html">Rate limiting</a></li>
+          <li><a href="/docs/logging.html">Logging</a></li>
+          <li><a href="/docs/websockets.html">WebSockets</a></li>
+          <li><a href="/docs/http2.html">HTTP/2</a></li>
+          <li><a href="/docs/fastcgi.html">FastCGI</a></li>
+          <li><a href="/docs/dotliquid.html">DotLiquid</a></li>
+          <li><a href="/docs/deployment.html">Deployment</a></li>
+          <li><a href="/docs/performance.html">Performance</a></li>
+        </ul>
+        <h2>Guides</h2>
+        <ul>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="/docs/fsharp-rest-api.html">REST API tutorial</a></li>
+          <li><a href="/docs/functional-web-programming.html">Functional web programming</a></li>
+          <li><a href="/docs/fsharp-web-frameworks.html">Frameworks compared</a></li>
+          <li><a href="/docs/api.html">Module map</a></li>
+          <li><a href="/reference/">API reference</a></li>
+        </ul>
+      </aside>
+      <div class="docs-content">
+
+        <h1>Functional web programming in F#</h1>
+        <p>Most .NET web frameworks are built from classes: controllers with actions, and a pipeline of middleware objects configured at startup. The functional approach starts somewhere else. A web app is a <strong>function</strong> from a request to a response, and you build it the way you build any program in F#: from small functions, combined.</p>
+        <p>This page shows that model with <a href="/">Suave</a>, which was designed around it (Giraffe later brought the same idea to ASP.NET Core). You will write your own pieces, combine them into an API with a key check, and test it without starting a server. All the code is from one project that builds, runs and passes its tests.</p>
+
+        <h2 id="one-type">One type</h2>
+        <p>Everything in Suave is a <code>WebPart</code>:</p>
+        <div class="code-block"><pre><code>type WebPart = HttpContext -&gt; Async&lt;HttpContext option&gt;</code></pre></div>
+        <p>It takes the request's context, which holds the request and the response being built, and does one of three things:</p>
+        <ul>
+          <li><strong>answers:</strong> returns the context with a response set, as <code>OK "Hello"</code> does;</li>
+          <li><strong>passes it on:</strong> returns the context, perhaps changed, for the next step;</li>
+          <li><strong>declines:</strong> returns <code>None</code>, meaning "not for me", so something else can try.</li>
+        </ul>
+        <p>That is the whole model. Routing, filters, responses, headers, authentication: all of them are functions of this type.</p>
+
+        <h2 id="by-hand">Writing WebParts by hand</h2>
+        <p>The project opens these modules:</p>
+        <div class="code-block"><pre><code>module App
+
+open System.Diagnostics
+open Suave
+open Suave.Filters
+open Suave.Operators
+open Suave.Successful
+open Suave.RequestErrors
+open Suave.Writers</code></pre></div>
+        <p>Here are two WebParts, one built from Suave's <code>OK</code> and one written out in full:</p>
+        <div class="code-block"><pre><code>// Answers every request
+let hello : WebPart = OK "Hello"
+
+// Passes GET requests on unchanged, and declines the rest
+let onlyGet : WebPart =
+  fun ctx -&gt; async {
+    if ctx.request.method = HttpMethod.GET then return Some ctx
+    else return None }</code></pre></div>
+        <p><code>onlyGet</code> is in effect what Suave's own <code>GET</code> filter does. There is nothing special about the built-in ones: your functions and Suave's are the same kind of thing, and combine the same way.</p>
+
+        <h2 id="combining">Combining them</h2>
+        <p>Two combinators do most of the work:</p>
+        <ul>
+          <li><code>a &gt;=&gt; b</code> runs <code>a</code>, then <code>b</code> on what <code>a</code> passed on. If <code>a</code> declines, so does the whole thing. Read it as "and then".</li>
+          <li><code>choose [a; b; c]</code> tries each in turn and takes the first that does not decline. Read it as "or else".</li>
+        </ul>
+        <p>So <code>GET &gt;=&gt; path "/" &gt;=&gt; OK "Hello"</code> reads as: a GET, and then the path <code>/</code>, and then answer Hello. A route table is a <code>choose</code> of such chains.</p>
+
+        <h2 id="pieces">Your own pieces</h2>
+        <p>Four kinds of pieces cover most needs. Each is a function you can name, reuse and test on its own.</p>
+        <h3>A filter</h3>
+        <p>It passes some requests on unchanged and declines the rest. <code>succeed</code> passes the context on; <code>never</code> declines.</p>
+        <div class="code-block"><pre><code>// A filter: passes requests with the right key, declines the rest
+let hasApiKey (expected : string) : WebPart =
+  request (fun r -&gt;
+    match r.header "x-api-key" with
+    | Choice1Of2 key when key = expected -&gt; succeed
+    | _ -&gt; never)</code></pre></div>
+        <h3>A gate</h3>
+        <p>It lets the right requests through to the part it protects, and answers everything else itself. It is built from the filter and <code>choose</code>: when the filter declines, <code>choose</code> moves on to the 401.</p>
+        <div class="code-block"><pre><code>// A gate: runs the part for requests with the key, answers 401 otherwise
+let requireApiKey (expected : string) (part : WebPart) : WebPart =
+  choose [
+    hasApiKey expected &gt;=&gt; part
+    Response.response HTTP_401 "send a valid x-api-key header"B ]</code></pre></div>
+        <h3>A writer</h3>
+        <p>It changes the response being built and passes it on.</p>
+        <div class="code-block"><pre><code>// A writer: changes the response, then passes it on
+let noCache : WebPart = setHeader "Cache-Control" "no-store"</code></pre></div>
+        <h3>A wrapper</h3>
+        <p>It takes a WebPart and returns a new one that does something around it, here timing it and reporting the time in a <code>Server-Timing</code> header, which browsers show in their developer tools.</p>
+        <div class="code-block"><pre><code>// A wrapper: runs another WebPart and times it
+let timed (part : WebPart) : WebPart =
+  fun ctx -&gt; async {
+    let clock = Stopwatch.StartNew()
+    match! part ctx with
+    | Some answered -&gt;
+      let ms = clock.Elapsed.TotalMilliseconds
+      return! setHeader "Server-Timing" (sprintf "app;dur=%.1f" ms) answered
+    | None -&gt; return None }</code></pre></div>
+
+        <div class="callout"><p><strong>Why the gate needs <code>choose</code>.</strong> It is tempting to write the gate as a single WebPart that answers 401 when the key is wrong, and put it in front with <code>&gt;=&gt;</code>:</p>
+        <div class="code-block"><pre><code>// Looks right, but lets every request through
+let requireApiKey (expected : string) : WebPart =
+  request (fun r -&gt;
+    match r.header "x-api-key" with
+    | Choice1Of2 key when key = expected -&gt; succeed
+    | _ -&gt; UNAUTHORIZED "send a valid x-api-key header")
+
+let api = requireApiKey "s3cret" &gt;=&gt; OK "Hello, API client"</code></pre></div>
+        <p>Without a key, this answers <strong>200 "Hello, API client"</strong>. An answer is not the end: it is a context with a response set, and <code>&gt;=&gt;</code> goes on to the next step, which replaces the 401 with its own response. Only <code>None</code> stops a chain. That is also what lets writers like <code>noCache</code> work after a response is set. So a gate declines, or takes the part it protects as a parameter, as above.</p></div>
+
+        <h2 id="together">Putting them together</h2>
+        <p>The policy for the API is now one line, and the app is a route table:</p>
+        <div class="code-block"><pre><code>// The pieces, combined into the policy for the API
+let api (key : string) (part : WebPart) : WebPart =
+  timed (requireApiKey key (noCache &gt;=&gt; part))
+
+let app : WebPart =
+  choose [
+    GET &gt;=&gt; path "/" &gt;=&gt; OK "Hello"
+    GET &gt;=&gt; path "/api/greeting" &gt;=&gt; api "s3cret" (OK "Hello, API client")
+    NOT_FOUND "Not found" ]</code></pre></div>
+        <p>Run it with <code>startWebServer defaultConfig App.app</code> and try it:</p>
+        <div class="code-block"><pre><code>$ curl -i localhost:8080/api/greeting
+HTTP/1.1 401 Unauthorized
+Server-Timing: app;dur=1.2
+
+send a valid x-api-key header
+
+
+$ curl -i -H 'x-api-key: s3cret' localhost:8080/api/greeting
+HTTP/1.1 200 OK
+Server-Timing: app;dur=0.3
+Cache-Control: no-store
+
+Hello, API client</code></pre></div>
+        <p>The order is in the code, not in a startup file: the timing wraps everything, the key check runs before the response is built, and <code>noCache</code> applies only to the API. The key is a plain parameter, so each use can have its own, and no container is needed to supply it.</p>
+
+        <h2 id="testing">Testing without a server</h2>
+        <p>A WebPart is a function, so a test calls it. There is no server to start, no port and no HTTP client: build a request, run the WebPart, look at what it returns. These tests use <a href="https://github.com/haf/expecto">Expecto</a>:</p>
+        <div class="code-block"><pre><code>module Tests
+
+open Expecto
+open Suave
+open App
+
+/// Runs a WebPart on a request, with no server and no network.
+let run (part : WebPart) meth path (headers : (string * string) list) =
+  let request =
+    { HttpRequest.empty with
+        rawMethod = meth
+        rawPath = path
+        headers = System.Collections.Generic.List headers }
+  part { HttpContext.empty with request = request } |&gt; Async.RunSynchronously
+
+let status (answer : HttpContext option) =
+  answer |&gt; Option.map (fun ctx -&gt; ctx.response.status.code)
+
+let header name (answer : HttpContext option) =
+  answer |&gt; Option.bind (fun ctx -&gt;
+    ctx.response.headers |&gt; List.tryFind (fst &gt;&gt; (=) name)
+    |&gt; Option.map snd)
+
+[&lt;Tests&gt;]
+let tests =
+  testList "app" [
+    test "the home page answers" {
+      Expect.equal (status (run app "GET" "/" [])) (Some 200) "200"
+    }
+    test "the API wants a key" {
+      let answer = run app "GET" "/api/greeting" []
+      Expect.equal (status answer) (Some 401) "401 without a key"
+    }
+    test "with the key, the API answers, uncached and timed" {
+      let answer = run app "GET" "/api/greeting" [ "x-api-key", "s3cret" ]
+      Expect.equal (status answer) (Some 200) "200"
+      Expect.equal (header "Cache-Control" answer) (Some "no-store") "uncached"
+      Expect.isSome (header "Server-Timing" answer) "timed"
+    }
+    test "a filter declines without answering" {
+      Expect.isNone (run (hasApiKey "s3cret") "GET" "/" []) "declined"
+    }
+  ]</code></pre></div>
+        <p>All four pass, in a few hundredths of a second. The same works for a single piece: the last test checks that the filter declines a request without a key, with no route around it.</p>
+
+        <h2 id="compared">Compared with middleware and controllers</h2>
+        <p>ASP.NET Core can do everything shown here, with middleware, filters and attributes, and it has a far larger ecosystem. The difference is in how the pieces fit together:</p>
+        <ul>
+          <li><strong>Pieces are values.</strong> A filter or a wrapper is a function you can pass around, put in a list, or build from parameters.</li>
+          <li><strong>The order is visible.</strong> What runs before what is written in the expression, so it can be read in one place.</li>
+          <li><strong>Configuration is arguments.</strong> Values such as the key are passed to the function that needs them.</li>
+          <li><strong>Testing is calling.</strong> Any piece, or the whole app, runs in a unit test without a host.</li>
+        </ul>
+        <p>On ASP.NET Core, Giraffe and Oxpecker bring this style to the platform; see <a href="fsharp-web-frameworks.html">F# web frameworks compared</a>.</p>
+
+        <h2 id="next">Where to go next</h2>
+        <ul>
+          <li><a href="async-and-composition.html">Async WebParts and &gt;=&gt;</a>, and <a href="composition.html">composition</a> in more depth.</li>
+          <li><a href="fsharp-rest-api.html">Build a REST API in F#</a>, step by step.</li>
+          <li><a href="validation.html">Validation and security</a>, with Suave's own CORS and authentication pieces.</li>
+        </ul>
+
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-links">
+        <a href="/docs/">Documentation</a>
+        <a href="/docs/recipes/">Recipes</a>
+        <a href="/reference/">API Reference</a>
+        <a href="/docs/faq.html">FAQ</a>
+        <a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a>
+        <a href="https://github.com/SuaveIO/suave/blob/master/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+      <p>&copy; 2026 Suave. Open source, Apache-2.0 licensed.</p>
+      <p>Suave is created and maintained by Ademar Gonzalez.</p>
+    </div>
+  </footer>
+  <script src="/js/main.js"></script>
+</body>
+</html>
