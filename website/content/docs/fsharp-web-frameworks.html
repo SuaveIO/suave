@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Suave, Giraffe, Falco, Saturn and Oxpecker compared: how each runs, its handlers and routing, the same app in each, and which to choose for your F# web app.">
+  <link rel="canonical" href="https://suave.io/docs/fsharp-web-frameworks.html">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Suave">
+  <meta property="og:title" content="F# web frameworks compared: Suave, Giraffe, Falco, Saturn">
+  <meta property="og:description" content="Suave, Giraffe, Falco, Saturn and Oxpecker compared: how each runs, its handlers and routing, the same app in each, and which to choose for your F# web app.">
+  <meta property="og:url" content="https://suave.io/docs/fsharp-web-frameworks.html">
+  <meta property="og:image" content="https://suave.io/images/head_600_trans.png">
+  <meta name="twitter:card" content="summary">
+  <title>F# web frameworks compared: Suave, Giraffe, Falco, Saturn</title>
+  <link rel="shortcut icon" href="/images/favicon.ico" type="image/x-icon">
+  <link rel="icon" href="/images/favicon-32x32.png" sizes="32x32" type="image/png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,650;8..60,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<header>
+    <div class="container">
+      <nav>
+        <a class="logo" href="/">
+          <img src="/images/head_600_trans.png" alt="" width="36" height="36">
+          Suave
+        </a>
+        <button id="hamburger" class="hamburger" aria-label="Toggle menu">
+          <span></span><span></span><span></span>
+        </button>
+        <ul id="nav-links" class="nav-links">
+          <li><a href="/">Home</a></li>
+          <li><a href="/docs/">Docs</a></li>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/reference/">API</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a></li>
+          <li><a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a></li>
+          <li><button id="theme-toggle" class="theme-toggle" aria-label="Toggle theme">☾</button></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <div class="docs-layout">
+      <aside class="docs-sidebar" aria-label="Documentation">
+        <h2>Start</h2>
+        <ul>
+          <li><a href="/docs/">Overview</a></li>
+          <li><a href="/docs/getting-started.html">Getting started</a></li>
+          <li><a href="/docs/routing.html">Routing</a></li>
+          <li><a href="/docs/request-response.html">Requests &amp; responses</a></li>
+        </ul>
+        <h2>Core</h2>
+        <ul>
+          <li><a href="/docs/router.html">Router</a></li>
+          <li><a href="/docs/binding-config.html">Bindings &amp; config</a></li>
+          <li><a href="/docs/file-handling.html">Files</a></li>
+          <li><a href="/docs/composition.html">Composition</a></li>
+          <li><a href="/docs/async-and-composition.html">Async &amp; &gt;=&gt;</a></li>
+          <li><a href="/docs/operators.html">Operators</a></li>
+          <li><a href="/docs/sessions.html">Sessions</a></li>
+          <li><a href="/docs/validation.html">Validation &amp; security</a></li>
+          <li><a href="/docs/rate-limiting.html">Rate limiting</a></li>
+          <li><a href="/docs/logging.html">Logging</a></li>
+          <li><a href="/docs/websockets.html">WebSockets</a></li>
+          <li><a href="/docs/http2.html">HTTP/2</a></li>
+          <li><a href="/docs/fastcgi.html">FastCGI</a></li>
+          <li><a href="/docs/dotliquid.html">DotLiquid</a></li>
+          <li><a href="/docs/deployment.html">Deployment</a></li>
+          <li><a href="/docs/performance.html">Performance</a></li>
+        </ul>
+        <h2>Guides</h2>
+        <ul>
+          <li><a href="/docs/recipes/">Recipes</a></li>
+          <li><a href="/docs/faq.html">FAQ</a></li>
+          <li><a href="/docs/fsharp-web-frameworks.html">Frameworks compared</a></li>
+          <li><a href="/docs/api.html">Module map</a></li>
+          <li><a href="/reference/">API reference</a></li>
+        </ul>
+      </aside>
+      <div class="docs-content">
+
+        <h1>F# web frameworks compared</h1>
+        <p>F# has several mature ways to build a web app or an API. They differ mostly in two things: whether they run on <strong>ASP.NET Core</strong> or bring their own server, and how much structure they give you. This page compares <strong>Suave</strong>, <strong>Giraffe</strong>, <strong>Falco</strong>, <strong>Saturn</strong> and <strong>Oxpecker</strong>, with the same small app written in each.</p>
+        <div class="callout"><p>We maintain Suave, so we have tried to be fair and to stick to facts you can check. Versions and activity are as of December 2026.</p></div>
+
+        <h2 id="short-answer">The short answer</h2>
+        <div class="table-scroll"><table>
+          <thead><tr><th>If you want…</th><th>Look at</th></tr></thead>
+          <tbody>
+            <tr><td>Functional handlers with everything ASP.NET Core offers: its middleware, authentication, dependency injection, Kestrel</td><td><strong>Giraffe</strong>, the most widely used, or <strong>Oxpecker</strong>, which builds on its ideas with ASP.NET Core endpoint routing</td></tr>
+            <tr><td>A small, simple toolkit on ASP.NET Core with its own HTML DSL</td><td><strong>Falco</strong></td></tr>
+            <tr><td>Rails- or Phoenix-style structure: controllers, pipelines, conventions</td><td><strong>Saturn</strong>, though its releases have slowed (see below)</td></tr>
+            <tr><td>No ASP.NET Core at all: one package with its own server, small enough to run from an <code>.fsx</code> script</td><td><strong>Suave</strong></td></tr>
+          </tbody>
+        </table></div>
+
+        <h2 id="at-a-glance">At a glance</h2>
+        <div class="table-scroll"><table>
+          <thead><tr><th></th><th>Suave</th><th>Giraffe</th><th>Falco</th><th>Saturn</th><th>Oxpecker</th></tr></thead>
+          <tbody>
+            <tr><th>Runs on</th><td>Its own server</td><td>ASP.NET Core</td><td>ASP.NET Core</td><td>Giraffe</td><td>ASP.NET Core</td></tr>
+            <tr><th>Handler</th><td><code>WebPart</code></td><td><code>HttpHandler</code></td><td><code>HttpHandler</code></td><td>Giraffe's</td><td><code>EndpointHandler</code></td></tr>
+            <tr><th>Routing</th><td><code>choose</code>, <code>pathScan</code></td><td><code>choose</code>, <code>routef</code></td><td>Endpoints, route templates</td><td><code>router</code></td><td>Endpoints, <code>routef</code></td></tr>
+            <tr><th>HTML</th><td>Your choice, or DotLiquid</td><td>Giraffe.ViewEngine</td><td>Falco.Markup</td><td>Giraffe's</td><td>Oxpecker.ViewEngine</td></tr>
+            <tr><th>Latest</th><td>4.5.0, Dec 2026</td><td>8.3.0, Jul 2026</td><td>5.2.0, Dec 2025</td><td>0.17.0, Apr 2024</td><td>3.0.0, Nov 2026</td></tr>
+            <tr><th>License</th><td>Apache 2.0</td><td>Apache 2.0</td><td>Apache 2.0</td><td>MIT</td><td>MIT</td></tr>
+          </tbody>
+        </table></div>
+
+        <p>Latest means the latest stable release on NuGet; Falco 6 is in preview. Saturn runs on Giraffe, and so on ASP.NET Core. The handler types show the main design difference:</p>
+        <ul>
+          <li><strong>Suave:</strong> <code>WebPart = HttpContext -&gt; Async&lt;HttpContext option&gt;</code>. A handler answers, or returns <code>None</code> to let the next one try.</li>
+          <li><strong>Giraffe</strong> (and so Saturn): <code>HttpHandler = HttpFunc -&gt; HttpContext -&gt; Task&lt;HttpContext option&gt;</code>. The same idea, with the next step passed in and .NET tasks.</li>
+          <li><strong>Falco:</strong> <code>HttpHandler = HttpContext -&gt; Task</code>, and <strong>Oxpecker:</strong> <code>EndpointHandler = HttpContext -&gt; Task</code>. ASP.NET Core's routing picks the handler, which then writes the response.</li>
+        </ul>
+
+        <h2 id="same-app">The same app in each</h2>
+        <p>Each program answers <code>GET /</code> with <em>Hello world</em> and <code>GET /hello/ana</code> with <em>Hello, ana!</em>. All five were built and run with the versions above on .NET 10.</p>
+
+        <h3 id="suave">Suave</h3>
+        <div class="code-block"><pre><code>open Suave
+open Suave.Filters
+open Suave.Operators
+open Suave.Successful
+
+let app =
+  choose [
+    GET &gt;=&gt; path "/" &gt;=&gt; OK "Hello world"
+    GET &gt;=&gt; pathScan "/hello/%s" (fun name -&gt; OK (sprintf "Hello, %s!" name)) ]
+
+startWebServer defaultConfig app</code></pre></div>
+        <p>A plain console project with one package, <code>Suave</code>. The same code runs as a script with <code>#r "nuget: Suave"</code>. Handlers are F# <code>Async</code> functions that either answer or pass, and <code>&gt;=&gt;</code> and <code>choose</code> combine them into the whole app.</p>
+        <ul>
+          <li><strong>Strengths:</strong> no ASP.NET Core dependency and very little to configure. The server includes HTTP/2, WebSockets, TLS, static files, sessions and rate limiting. The surface is small enough to learn in an afternoon.</li>
+          <li><strong>Trade-offs:</strong> it does not plug into ASP.NET Core's middleware, authentication handlers or dependency injection, so libraries built for those need an adapter or a replacement. Its community is smaller than Giraffe's.</li>
+        </ul>
+
+        <h3 id="giraffe">Giraffe</h3>
+        <div class="code-block"><pre><code>open Microsoft.AspNetCore.Builder
+open Microsoft.Extensions.DependencyInjection
+open Giraffe
+
+let webApp =
+    choose [
+        GET &gt;=&gt; route "/" &gt;=&gt; text "Hello world"
+        GET &gt;=&gt; routef "/hello/%s" (fun name -&gt; text (sprintf "Hello, %s!" name)) ]
+
+let builder = WebApplication.CreateBuilder()
+builder.Services.AddGiraffe() |&gt; ignore
+let app = builder.Build()
+app.UseGiraffe webApp
+app.Run()</code></pre></div>
+        <p>Giraffe was inspired by Suave and brings the same style of composition to ASP.NET Core, as middleware. It describes itself as the functional counterpart of ASP.NET Core MVC.</p>
+        <ul>
+          <li><strong>Strengths:</strong> the most widely used F# web framework, with the most examples and answers online. You get the whole ASP.NET Core ecosystem: authentication, dependency injection, configuration, OpenAPI tools and Kestrel.</li>
+          <li><strong>Trade-offs:</strong> you take on ASP.NET Core's hosting model and its setup alongside the functional core.</li>
+        </ul>
+
+        <h3 id="falco">Falco</h3>
+        <div class="code-block"><pre><code>open Falco
+open Falco.Routing
+open Microsoft.AspNetCore.Builder
+
+let endpoints =
+    [ get "/" (Response.ofPlainText "Hello world")
+      mapGet "/hello/{name}" (fun route -&gt; route.GetString "name") (fun name -&gt;
+          Response.ofPlainText (sprintf "Hello, %s!" name)) ]
+
+let wapp = WebApplication.Create()
+wapp.UseRouting().UseFalco(endpoints).Run()</code></pre></div>
+        <p>Falco is a toolkit on ASP.NET Core's endpoint routing. A handler is simply <code>HttpContext -&gt; Task</code>, and routes are a list of endpoints using ASP.NET Core route templates.</p>
+        <ul>
+          <li><strong>Strengths:</strong> a simple model that is easy to learn, with a uniform API for reading request data, <code>Falco.Markup</code> for HTML, and companion libraries for htmx and OpenAPI. It is actively developed, with version 6 in preview.</li>
+          <li><strong>Trade-offs:</strong> a smaller community than Giraffe's. Handlers write the response directly rather than composing as "answer or pass", which some find more direct and others less composable.</li>
+        </ul>
+
+        <h3 id="saturn">Saturn</h3>
+        <div class="code-block"><pre><code>open Saturn
+open Giraffe
+
+let appRouter =
+    router {
+        get "/" (text "Hello world")
+        getf "/hello/%s" (fun name -&gt; text (sprintf "Hello, %s!" name)) }
+
+let app = application { use_router appRouter }
+
+run app</code></pre></div>
+        <p>Saturn is built on Giraffe and adds server-side MVC structure in the style of Phoenix and Rails: <code>application</code>, <code>router</code>, <code>controller</code> and <code>pipeline</code> computation expressions. It has long been the default server in the SAFE Stack template.</p>
+        <ul>
+          <li><strong>Strengths:</strong> conventions and structure for larger apps, with Giraffe and ASP.NET Core underneath.</li>
+          <li><strong>Trade-offs:</strong> its latest release, 0.17.0, came out in April 2024 and targets .NET 6, and the repository has had little activity since. It still runs on newer .NET, but check its activity before starting something new.</li>
+        </ul>
+
+        <h3 id="oxpecker">Oxpecker</h3>
+        <div class="code-block"><pre><code>open Microsoft.AspNetCore.Builder
+open Microsoft.Extensions.DependencyInjection
+open Oxpecker
+
+let endpoints =
+    [ GET [
+        route "/" (text "Hello world")
+        routef "/hello/{%s}" (fun name -&gt; text (sprintf "Hello, %s!" name)) ] ]
+
+let builder = WebApplication.CreateBuilder()
+builder.Services.AddRouting().AddOxpecker() |&gt; ignore
+let app = builder.Build()
+app.UseRouting().UseOxpecker(endpoints) |&gt; ignore
+app.Run()</code></pre></div>
+        <p>Oxpecker describes its server side as a refined version of Giraffe, on ASP.NET Core endpoint routing, and keeps much of Giraffe's API. The same repository also has a view engine, htmx support and an F# front end on Solid.js.</p>
+        <ul>
+          <li><strong>Strengths:</strong> a familiar API for Giraffe users, with typed route parameters and native endpoint routing. It is actively developed, and reports strong results in the TechEmpower benchmarks.</li>
+          <li><strong>Trade-offs:</strong> it is younger, with a smaller community, and differs from Giraffe in places, so Giraffe code needs some changes to move over.</li>
+        </ul>
+
+        <h2 id="performance">What about performance?</h2>
+        <p>All five are fast enough for the great majority of web apps and APIs, where the database and the network dominate. If raw throughput matters for your case, measure your own workload. The <a href="https://www.techempower.com/benchmarks/" rel="noopener">TechEmpower benchmarks</a> include several of these frameworks, and <a href="performance.html">Suave's performance page</a> describes how Suave is tuned.</p>
+
+        <h2 id="hosting">Hosting</h2>
+        <p>All of them run anywhere .NET runs: a VM, a container, a platform that runs .NET, behind nginx or IIS. For Suave there is also <a href="https://suaveapps.com">Suave apps</a>, hosting made for it: write a script in the browser or push a repository, and the app is live at its own HTTPS address. It is free for up to 3 apps, and the <a href="https://github.com/SuaveIO/suave-apps-starter">starter repository</a> deploys in one click.</p>
+
+        <h2 id="next">Trying Suave</h2>
+        <ul>
+          <li><a href="getting-started.html">Getting started</a>: install it and run your first server.</li>
+          <li><a href="routing.html">Routing</a>: <code>path</code>, <code>pathScan</code> and HTTP methods.</li>
+          <li><a href="recipes/">Recipes</a>: copy-paste examples for REST APIs, JSON, WebSockets, HTTPS and more.</li>
+        </ul>
+
+      </div>
+    </div>
+  </main>
+<footer>
+    <div class="container">
+      <div class="footer-links">
+        <a href="/docs/">Documentation</a>
+        <a href="/docs/recipes/">Recipes</a>
+        <a href="/reference/">API Reference</a>
+        <a href="/docs/faq.html">FAQ</a>
+        <a href="https://github.com/SuaveIO/suave" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://www.nuget.org/packages/Suave/" target="_blank" rel="noopener">NuGet</a>
+        <a href="https://github.com/SuaveIO/suave/blob/master/LICENSE" target="_blank" rel="noopener">License</a>
+      </div>
+      <p>&copy; 2026 Suave. Open source, Apache-2.0 licensed.</p>
+      <p>Suave is created and maintained by Ademar Gonzalez.</p>
+    </div>
+  </footer>
+  <script src="/js/main.js"></script>
+</body>
+</html>

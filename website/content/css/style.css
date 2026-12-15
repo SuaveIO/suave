@@ -135,6 +135,16 @@ table {
   font-size: 0.95rem;
 }
 
+/* A wide table scrolls sideways on its own instead of widening the page. */
+.table-scroll {
+  overflow-x: auto;
+  margin-bottom: 1.5rem;
+}
+
+.table-scroll table {
+  margin-bottom: 0;
+}
+
 th, td {
   padding: 0.65rem 0.85rem;
   border: 1px solid var(--color-border);
