@@ -10,7 +10,6 @@ module Http =
   open Suave.Utils
   open Suave.Sockets
 
-  [<RequireQualifiedAccess>]
   type HttpMethod =
     | GET
     | POST

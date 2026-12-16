@@ -1,3 +1,6 @@
+## Unreleased
+* Suave builds with the .NET 11 SDK. Its F# compiler refused a `RequireQualifiedAccess` attribute that `HttpMethod` had in `Http.fs` but not in `Http.fsi` (FS3888). The signature always took precedence, so the attribute had no effect outside that file; it is removed, and `HttpMethod` is unchanged for users
+
 ## New in v4.5.0 (Released 2026-12-14)
 * New HTTPS connections cost less CPU. Each TLS handshake used to rebuild the certificate's context, and with it the certificate chain; `HTTPS` and `HTTPSWithSni` bindings now build it once per certificate and reuse it. A `CertificateSelector` that returns a new certificate object (a renewal) gets a new context. In a local benchmark of one new connection per request, server CPU per connection fell by about 40%. New `SslTransport.certificateContext` and `SslTransport.serverOptionsSelection` expose the same for custom TLS setups
 * New `Proxy.proxyWithClient`: `proxyWith`, sending through the caller's `HttpClient` instead of Suave's shared one. A `SocketsHttpHandler` with `MaxConnectionsPerServer`, for example, caps the connections to each upstream, so a burst of requests waits for a pooled connection instead of opening one each (which overflows an upstream with a short listen queue). `proxyWith` and `ProxyOptions` are unchanged
