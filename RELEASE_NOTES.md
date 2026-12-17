@@ -1,4 +1,4 @@
-## Unreleased
+## New in v4.5.1 (Released 2026-12-17)
 * Suave builds with the .NET 11 SDK. Its F# compiler refused a `RequireQualifiedAccess` attribute that `HttpMethod` had in `Http.fs` but not in `Http.fsi` (FS3888). The signature always took precedence, so the attribute had no effect outside that file; it is removed, and `HttpMethod` is unchanged for users
 * Fix form and query field names not being percent-decoded: only values were. A form field sent as `line_items%5B0%5D%5Bquantity%5D=1` (how .NET's `FormUrlEncodedContent` sends `line_items[0][quantity]`) appeared in `request.form` under its encoded name, and `+` in a name stayed a `+`. `request.form`, `request.query` and the helpers built on them (`formData`, `queryParam`, `queryFlag` and others) now use decoded names. This changes behaviour: code that looked fields up by their encoded names must use the decoded ones
 
