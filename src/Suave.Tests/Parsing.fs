@@ -110,6 +110,21 @@ let parseQuery =
       let actualD = subject.[5] |> snd |> Option.get
       Expect.equal actualD "=5==" "d should be '=5=='"
 
+    testCase "decodes encoded brackets in names" <| fun _ ->
+      let subject =
+        Parsing.parseData "line_items%5B0%5D%5Bquantity%5D=1&line_items%5B0%5D%5Bprice%5D=price_123"
+      Expect.equal subject
+        [ "line_items[0][quantity]", Some "1"; "line_items[0][price]", Some "price_123" ] "names decoded"
+
+    testCase "decodes + in names as spaces" <| fun _ ->
+      Expect.equal (Parsing.parseData "first+name=Jane+Doe") [ "first name", Some "Jane Doe" ] "name and value decoded"
+
+    testCase "decodes %3D in names and keeps = in values" <| fun _ ->
+      Expect.equal (Parsing.parseData "a%3Db=c=d") [ "a=b", Some "c=d" ] "name with encoded ="
+
+    testCase "decodes a bare encoded key in a query string" <| fun _ ->
+      Expect.equal (Parsing.parseQuery "filter%5Bactive%5D&x=1") [ "filter[active]", None; "x", Some "1" ] "bare key decoded"
+
     ]
 
 [<Tests>]
@@ -167,6 +182,21 @@ let queryString cfg =
     testCase "form keys without value are still (key, Some \"\")" <| fun _ ->
       let r = { HttpRequest.empty with rawForm = Encoding.ASCII.GetBytes "a=1&b&c=" }
       Expect.equal r.form [ "a", Some "1"; "b", Some ""; "c", Some "" ] "form"
+
+    testCase "formData finds a field by its decoded name" <| fun _ ->
+      let r = { HttpRequest.empty with rawForm = Encoding.ASCII.GetBytes "line_items%5B0%5D%5Bquantity%5D=2" }
+      Expect.equal (r.formData "line_items[0][quantity]") (Choice1Of2 "2") "formData"
+
+    testCase "formData over the wire, FormUrlEncodedContent names" <| fun _ ->
+      let app =
+        request (fun r ->
+          match r.formData "line_items[0][quantity]" with
+          | Choice1Of2 v -> OK v
+          | Choice2Of2 _ -> OK "missing")
+      let content =
+        new FormUrlEncodedContent([ Collections.Generic.KeyValuePair("line_items[0][quantity]", "3") ])
+      let actual = runWithConfig app |> req HttpMethod.POST "/" (Some (content :> System.Net.Http.HttpContent))
+      Expect.equal actual "3" "parsed by a live server"
     ]
 
 [<Tests>]
