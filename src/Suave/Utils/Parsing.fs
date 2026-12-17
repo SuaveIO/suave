@@ -20,14 +20,15 @@ let isLocalAddress (ip : string) =
 /// no `=` at all.
 let private parseDataWith (bareKeyValue : string option) (s : string) =
   let parseArr (d : string array) =
+    let name = WebUtility.UrlDecode(d.[0])
     if d.Length = 1 then
-      d.[0], bareKeyValue
+      name, bareKeyValue
     else
       let value =
         Array.tail d
         |> Array.map (fun x -> WebUtility.UrlDecode(x))
         |>  fun x -> String.Join('=',x)
-      d.[0], Some (value)
+      name, Some (value)
   
   if String.IsNullOrWhiteSpace(s) then
     []
