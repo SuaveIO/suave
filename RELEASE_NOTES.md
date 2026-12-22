@@ -1,4 +1,4 @@
-## Unreleased
+## New in v4.5.2 (Released 2026-12-22)
 * Fix the Suave dependency of the Suave.DotLiquid and Suave.Json packages. Their 4.x releases still declared `Suave (>= 3.2.0 && < 4.0.0)`, so restoring them with Suave 4 warned NU1608, and a project without its own Suave reference got Suave 3. Each now depends on the Suave version released with it, up to (not including) 5.0
 
 ## New in v4.5.1 (Released 2026-12-17)
