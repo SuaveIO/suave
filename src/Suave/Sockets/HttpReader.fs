@@ -456,7 +456,11 @@ type HttpReader(transport : ITransport, pipe: Pipe, cancellationToken: Threading
   member internal x.scanMarker (marker: byte[]) (select : SelectFunction)
       : ValueTask<Result<ScanResult,Error>> =
     let mutable rr = Unchecked.defaultof<ReadResult>
-    if pipe.Reader.TryRead(&rr) then
+    if readLimited && readRemaining < marker.LongLength then
+      // What is left of the budget cannot hold the marker. Reading on would wait
+      // for input the client, having sent its whole body, will never send.
+      ValueTask<Result<ScanResult,Error>>(Result.Ok(ScanResult.Error bodyOverrun))
+    elif pipe.Reader.TryRead(&rr) then
       match x.tryScanRead marker select rr with
       | ValueSome r -> ValueTask<Result<ScanResult,Error>>(r)
       | ValueNone -> ValueTask<Result<ScanResult,Error>>(x.scanMarkerAsync marker select)

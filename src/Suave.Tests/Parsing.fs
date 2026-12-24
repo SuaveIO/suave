@@ -543,9 +543,9 @@ let filePartSinkTests cfg =
       Expect.isFalse errorCalled   "onError should not have been called"
       Expect.equal   capturedBytes fileContent "sink stream should contain the exact file bytes"
 
-    testCase "custom sink onError is called for empty file part" <| fun _ ->
+    testCase "custom sink onError is called for a file input left empty" <| fun _ ->
       let boundary    = "test-boundary-456"
-      let fileName    = "empty.txt"
+      let fileName    = ""     // what a browser sends when no file is selected
       let mimeType    = "text/plain"
       let fileContent = [||]   // zero bytes
 
@@ -564,11 +564,24 @@ let filePartSinkTests cfg =
       let sinkConfig : SuaveConfig = { cfg with filePartSink = Some sink }
       let body = buildMultipartBody boundary fileName mimeType fileContent
 
-      // Empty file → request returns no upload; server responds with the "unexpected file count" branch
+      // No upload: the server responds with the "unexpected file count" branch
       let _ = runWith sinkConfig webpart |> req HttpMethod.POST "/" (Some (makeMultipartContent boundary body))
 
       Expect.isTrue  errorCalled   "onError should have been called for empty part"
       Expect.isFalse successCalled "onSuccess should not have been called for empty part"
+
+    testCase "custom sink onSuccess is called for an empty file that has a name" <| fun _ ->
+      let mutable errorCalled = false
+      let sink : FilePartSink = fun fieldName fn mt ->
+        { stream    = new MemoryStream()
+          onSuccess = fun () -> { fieldName = fieldName; fileName = fn; mimeType = mt; tempFilePath = "" }
+          onError   = fun () -> errorCalled <- true }
+      let body = buildMultipartBody "test-boundary-789" "empty.txt" "text/csv" [||]
+      let actual =
+        runWith { cfg with filePartSink = Some sink } webpart
+        |> req HttpMethod.POST "/" (Some (makeMultipartContent "test-boundary-789" body))
+      Expect.equal actual "file|empty.txt|text/csv" "the empty file is an upload"
+      Expect.isFalse errorCalled "onError should not have been called"
   ]
 
 

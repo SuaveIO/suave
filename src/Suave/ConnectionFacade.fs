@@ -217,17 +217,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       | Some sink ->
         sink fieldName filename contentType
       | None ->
-        let tempFilePath = Path.GetTempFileName()
-        tempFiles.Add tempFilePath
-        let tempFile = new FileStream(tempFilePath, FileMode.Truncate) :> IO.Stream
-        { stream    = tempFile
-          onSuccess = fun () ->
-            { fieldName    = fieldName
-              fileName     = filename
-              mimeType     = contentType
-              tempFilePath = tempFilePath }
-          onError   = fun () ->
-            try File.Delete tempFilePath with _ -> () }
+        MultipartBody.tempFileWriter tempFiles fieldName filename contentType
 
     // Read the part body into the writer's stream, tracking the number of bytes written.
     let readFileDataHelper () =
@@ -261,12 +251,12 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
             writer.onError()
             Task.FromResult(Result.Error e)
           | Ok _ ->
-            if bytesWritten > 0L then
-              let upload = writer.onSuccess()
-              Task.FromResult(Ok (Some upload))
-            else
+            if MultipartBody.isUnselectedFile filename bytesWritten then
               writer.onError()
               Task.FromResult(Ok None)
+            else
+              let upload = writer.onSuccess()
+              Task.FromResult(Ok (Some upload))
       ).Unwrap()
 
     ValueTask<Result<HttpUpload option,Error>>(mainTask)
@@ -284,18 +274,9 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           (partHeaders @@ "content-disposition")
           @|! (None, "Missing 'content-disposition'")
 
+        let headerParams = headerParams contentDisposition
         match partHeaders @@ "content-type" with
-        | Choice1Of2 contentType ->
-          let headerParams = headerParams contentDisposition
-          let! res = readFilePart boundary headerParams fieldName contentType
-          match res with
-          | Some upload ->
-            files.Add(upload)
-            return! loop ()
-          | None ->
-            return! loop ()
-
-        | Choice2Of2 _ ->
+        | Choice2Of2 _ when not (MultipartBody.hasFileName headerParams) ->
           use mem = new MemoryStream()
           let! a =
             reader.readUntilPattern (ASCII.bytes(eol + boundary)) (fun x y -> 
@@ -304,6 +285,12 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
               )
           let byts = mem.ToArray()
           multiPartFields.Add (fieldName, Globals.UTF8.GetString(byts, 0, byts.Length))
+          return! loop ()
+
+        | contentType ->
+          let contentType = contentType |> Choice.orDefault MultipartBody.defaultContentType
+          let! res = readFilePart boundary headerParams fieldName contentType
+          res |> Option.iter files.Add
           return! loop ()
       }
     loop ()
@@ -333,7 +320,8 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           do! parseMultipartMixed fieldName subboundary
           do! reader.skip boundary.Length
 
-        | Choice1Of2 contentType when headerParams.ContainsKey "filename" ->
+        | contentType when MultipartBody.hasFileName headerParams ->
+          let contentType = contentType |> Choice.orDefault MultipartBody.defaultContentType
           let! res = readFilePart boundary headerParams fieldName contentType
           res |> Option.iter files.Add
 
@@ -358,7 +346,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
       ValueTask<Result<string,Error>>(
         task {
           if reader.readLimitRemaining < 2L then
-            return Result.Error (InputDataError (Some 400, "Invalid multipart format"))
+            return Result.Error (InputDataError (Some 400, "Bad Request: Invalid multipart format"))
           else
             let suffix = Array.zeroCreate<byte> 2
             let mutable got = 0
@@ -389,7 +377,7 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
             // reached end boundary
             parsing <- false
           else if suffix <> "\r\n" then
-            result <- Result.Error(InputDataError (Some 413, "Invalid multipart format"))
+            result <- Result.Error(InputDataError (Some 400, "Bad Request: Invalid multipart format"))
             error <- true
         | Result.Error e ->
           result <- Result.Error e
@@ -400,12 +388,25 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
         return Ok()
     }
 
+    // Skips to the first delimiter: a preamble before it is ignored (RFC 2046
+    // §5.1.1), as `MultipartBody` does.
+    let skipToFirstDelimiter () : SocketOp<unit> =
+      ValueTask<Result<unit,Error>>(
+        task {
+          match! reader.readUntilPattern (ASCII.bytes boundary) (fun _ _ -> Continue 0) with
+          | Ok _ -> return Ok ()
+          | Result.Error (InputDataError _) ->
+            return Result.Error (InputDataError (Some 400, "Bad Request: No multipart boundary found"))
+          | Result.Error e -> return Result.Error e
+        })
+
     socket {
-      let! firstLine = reader.readLine()
-      if firstLine<>boundary then
-        return! SocketOp.abort (InputDataError (Some 413, "Invalid multipart format"))
-      else
-        return! SocketOp.ofTask (parsePartLoop ())
+      do! skipToFirstDelimiter ()
+      let! suffix = readDelimiterSuffix ()
+      match suffix with
+      | "--" -> return () // no parts
+      | "\r\n" -> return! SocketOp.ofTask (parsePartLoop ())
+      | _ -> return! SocketOp.abort (InputDataError (Some 400, "Bad Request: Invalid multipart format"))
     }
 
   /// Reads raw POST data
@@ -534,6 +535,8 @@ type ConnectionFacade(connection: Connection, runtime: HttpRuntime, connectionPo
           | ValueSome contentLength ->
             let contentLength = int contentLength
             match contentTypeHeader with
+            | Choice1Of2 ce when String.startsWith "multipart/form-data" ce && parseBoundary ce = "" ->
+              return Result.Error (InputDataError (Some 400, "Bad Request: Missing multipart boundary"))
             | Choice1Of2 ce when String.startsWith "multipart/form-data" ce ->
               let boundary = "--" + parseBoundary ce
               // The multipart parser reads up to delimiters rather than a byte
