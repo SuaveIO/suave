@@ -88,21 +88,39 @@ module internal MultipartBody =
       | true, value -> Ok (value.Trim('"'))
       | _ -> Result.Error "Key 'filename' was not present in 'content-disposition'"
 
+  /// True when a part's Content-Disposition parameters name a file, which
+  /// makes the part an upload whether or not it has a Content-Type.
+  let hasFileName (ps : Dictionary<string, string>) =
+    ps.ContainsKey "filename" || ps.ContainsKey "filename*"
+
+  /// The type of a file part without a Content-Type (RFC 7578 §4.4).
+  let defaultContentType = "text/plain"
+
+  /// True for the part a browser sends for a file input left empty: no name and
+  /// no content. It gives no upload; an empty file that has a name does.
+  let isUnselectedFile (name : string) (length : int64) = length = 0L && name = ""
+
+  /// Writes a file part to a new temp file, recorded in `tempFiles`.
+  let tempFileWriter (tempFiles : List<string>) fieldName name contentType : FilePartWriter =
+    let path = Path.GetTempFileName()
+    tempFiles.Add path
+    // Not `FileMode.Truncate`, although the file is empty: ext4 starts writing a
+    // truncated file to disk as soon as it is closed, and deleting it after the
+    // response then waits for the disk, blocking a thread pool thread.
+    { stream    = new FileStream(path, FileMode.Open) :> Stream
+      onSuccess = fun () ->
+        { fieldName = fieldName; fileName = name; mimeType = contentType; tempFilePath = path }
+      onError   = fun () -> try File.Delete path with _ -> () }
+
   /// Write a file part to `filePartSink`, or to a temp file recorded in
-  /// `tempFiles`. An empty part gives no upload, as over HTTP/1.1.
+  /// `tempFiles`. An unselected file input gives no upload, as over HTTP/1.1.
   let private writeFile (runtime : HttpRuntime) (tempFiles : List<string>) fieldName name contentType (data : ArraySegment<byte>) =
-    if data.Count = 0 then None
+    if isUnselectedFile name (int64 data.Count) then None
     else
       let writer =
         match runtime.filePartSink with
         | Some sink -> sink fieldName name contentType
-        | None ->
-          let path = Path.GetTempFileName()
-          tempFiles.Add path
-          { stream    = new FileStream(path, FileMode.Truncate) :> Stream
-            onSuccess = fun () ->
-              { fieldName = fieldName; fileName = name; mimeType = contentType; tempFilePath = path }
-            onError   = fun () -> try File.Delete path with _ -> () }
+        | None -> tempFileWriter tempFiles fieldName name contentType
       try
         writer.stream.Write(data.Array, data.Offset, data.Count)
         writer.stream.Dispose()
@@ -115,7 +133,7 @@ module internal MultipartBody =
   let private text (data : ArraySegment<byte>) = Globals.UTF8.GetString(data.Array, data.Offset, data.Count)
 
   /// The values of a `multipart/mixed` part of field `fieldName`: parts with
-  /// a Content-Type are files, others fields.
+  /// a file name or a Content-Type are files, others fields.
   let private addMixed runtime tempFiles (files : List<HttpUpload>) (fields : List<string * string>) fieldName body boundary =
     match parts body boundary with
     | Result.Error e -> Result.Error e
@@ -123,13 +141,15 @@ module internal MultipartBody =
       let mutable error = None
       for (headers, data) in found do
         if error.IsNone then
+          let ps = headerParams (defaultArg (header "content-disposition" headers) "")
           match header "content-type" headers with
-          | Some contentType ->
-            let ps = headerParams (defaultArg (header "content-disposition" headers) "")
+          | None when not (hasFileName ps) -> fields.Add((fieldName, text data))
+          | contentType ->
             match fileName ps with
-            | Ok name -> writeFile runtime tempFiles fieldName name contentType data |> Option.iter files.Add
+            | Ok name ->
+              writeFile runtime tempFiles fieldName name (defaultArg contentType defaultContentType) data
+              |> Option.iter files.Add
             | Result.Error e -> error <- Some e
-          | None -> fields.Add((fieldName, text data))
       match error with
       | Some e -> Result.Error e
       | None -> Ok ()
@@ -163,9 +183,11 @@ module internal MultipartBody =
                   match addMixed runtime tempFiles files fields fieldName nested (parseBoundary ct) with
                   | Result.Error e -> error <- Some e
                   | Ok () -> ()
-                | Some ct when ps.ContainsKey "filename" || ps.ContainsKey "filename*" ->
+                | ct when hasFileName ps ->
                   match fileName ps with
-                  | Ok name -> writeFile runtime tempFiles fieldName name ct data |> Option.iter files.Add
+                  | Ok name ->
+                    writeFile runtime tempFiles fieldName name (defaultArg ct defaultContentType) data
+                    |> Option.iter files.Add
                   | Result.Error e -> error <- Some e
                 | _ -> fields.Add((fieldName, text data))
         match error with
